@@ -139,7 +139,25 @@ class mydreame extends eqLogic {
             'email' => config::byKey('email', __CLASS__),
             'password' => config::byKey('password', __CLASS__),
             'region' => config::byKey('region', __CLASS__, 'eu'),
+            // Dossier où le démon écrit les images des cartes (lues par core/php/mydreameMap.php)
+            'map_dir' => self::getMapDir(),
         ));
+    }
+
+    public static function getMapDir() {
+        return jeedom::getTmpFolder(__CLASS__) . '/maps';
+    }
+
+    /**
+     * Chemin de l'image de la carte de cet équipement (écrite par le démon), ou null.
+     */
+    public function getMapFile() {
+        $did = (string) $this->getLogicalId();
+        if (!preg_match('/^[A-Za-z0-9._-]+$/', $did)) {
+            return null;
+        }
+        $file = self::getMapDir() . '/map_' . $did . '.png';
+        return file_exists($file) ? $file : null;
     }
 
     /**
@@ -197,6 +215,9 @@ class mydreame extends eqLogic {
         foreach ($values as $key => $value) {
             if ($key == 'rooms' && is_array($value)) {
                 $this->updateRooms($value);
+            } elseif ($key == 'map_time') {
+                // L'image est déjà écrite ; la valeur (horodatage) sert à recharger le widget.
+                $this->checkAndUpdateCmd('map', intval($value));
             } elseif (in_array($key, self::VALUE_KEYS)) {
                 $this->checkAndUpdateCmd($key, $value);
             } elseif (in_array($key, self::ENUM_KEYS)) {
@@ -305,6 +326,10 @@ class mydreame extends eqLogic {
             $cmd->setIsHistorized(isset($def['isHistorized']) ? $def['isHistorized'] : 0);
             if (isset($def['unite'])) {
                 $cmd->setUnite($def['unite']);
+            }
+            if (isset($def['template'])) {
+                $cmd->setTemplate('dashboard', $def['template']);
+                $cmd->setTemplate('mobile', $def['template']);
             }
             if (isset($def['generic_type'])) {
                 $cmd->setGeneric_type($def['generic_type']);
@@ -451,7 +476,9 @@ class mydreameCmd extends cmd {
                 $params = array('action' => 'refresh');
                 break;
             case 'refresh_rooms':
-                $params = array('action' => 'get_rooms');
+            case 'refresh_map':
+                // Une seule demande de carte donne les pièces et l'image.
+                $params = array('action' => 'get_map');
                 break;
             case 'clean_room':
                 if (!isset($_options['select']) || $_options['select'] === '') {

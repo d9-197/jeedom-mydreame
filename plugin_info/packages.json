@@ -12,7 +12,8 @@
     "cryptography": {"version": "42.0.0"},
     "pyOpenSSL": {},
     "certifi": {},
-    "python-miio": {}
+    "python-miio": {},
+    "Pillow": {}
   },
   "npm": {},
   "yarn": {},

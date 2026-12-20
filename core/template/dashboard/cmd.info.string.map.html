@@ -1,0 +1,27 @@
+<div class="cmd cmd-widget #history#" data-type="info" data-subtype="string" data-template="map" data-cmd_id="#id#" data-cmd_uid="#uid#" data-version="#version#" data-eqLogic_id="#eqLogic_id#" style="min-width:120px;">
+  <div class="title #hide_name#">
+    <div class="cmdName">#name_display#</div>
+  </div>
+  <div class="content">
+    <img class="mydreameMap" alt="" style="max-width:100%;max-height:400px;display:none;">
+    <span class="mydreameNoMap">{{Pas encore de carte}}</span>
+  </div>
+  <script>
+    jeedom.cmd.addUpdateFunction('#id#', function(_options) {
+      let cmd = document.querySelector('.cmd[data-cmd_uid="#uid#"]')
+      if (!cmd) return
+      let img = cmd.querySelector('.mydreameMap')
+      let empty = cmd.querySelector('.mydreameNoMap')
+      if (!_options.value || _options.value == '0') {
+        img.style.display = 'none'
+        empty.style.display = ''
+        return
+      }
+      // La valeur est l'heure de la dernière image : elle change l'URL et évite le cache.
+      img.onload = function() { img.style.display = ''; empty.style.display = 'none' }
+      img.onerror = function() { img.style.display = 'none'; empty.style.display = '' }
+      img.src = 'plugins/mydreame/core/php/mydreameMap.php?id=#eqLogic_id#&t=' + encodeURIComponent(_options.value)
+    })
+    jeedom.cmd.refreshValue([{ cmd_id: '#id#', value: '#value#', display_value: '#state#', valueDate: '#valueDate#', collectDate: '#collectDate#', alertLevel: '#alertLevel#', unit: '#unite#' }])
+  </script>
+</div>

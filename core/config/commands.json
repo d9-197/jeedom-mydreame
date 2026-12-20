@@ -30,5 +30,7 @@
   {"logicalId": "clean_room", "name": "Nettoyer une pièce", "type": "action", "subType": "select", "isVisible": 1, "listValue": ""},
   {"logicalId": "clean_rooms", "name": "Nettoyer des pièces", "type": "action", "subType": "message", "isVisible": 0},
   {"logicalId": "refresh_rooms", "name": "Relire les pièces", "type": "action", "subType": "other", "isVisible": 0},
+  {"logicalId": "map", "name": "Carte", "type": "info", "subType": "string", "isVisible": 1, "template": "mydreame::map"},
+  {"logicalId": "refresh_map", "name": "Relire la carte", "type": "action", "subType": "other", "isVisible": 1},
   {"logicalId": "refresh", "name": "Rafraîchir", "type": "action", "subType": "other", "isVisible": 1}
 ]

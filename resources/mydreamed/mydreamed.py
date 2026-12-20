@@ -8,6 +8,10 @@ de Tasshack/dreame-vacuum (voir dreame/README.md) et dialogue avec Jeedom :
 Messages envoyés à Jeedom :
   {"account": {"status": ..., "devices": [...]}}
   {"devices": {"<did>": {"battery": 100, "state": 13, "state_name": "CHARGING_COMPLETED", ...}}}
+
+L'image de la carte est écrite dans le dossier donné par Jeedom à la connexion
+(map_dir, dossier temporaire du plugin) sous le nom map_<did>.png ; le démon
+envoie alors devices::<did>::map_time.
 """
 
 from __future__ import annotations
@@ -24,7 +28,8 @@ from jeedomdaemon.base_daemon import BaseDaemon
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dreame.protocol import DreameVacuumDreameHomeCloudProtocol  # noqa: E402
-from rooms import MapDecodeError, decode_map_json, model_iv, rooms_from_map_json  # noqa: E402
+from map_render import Frame, render_png  # noqa: E402
+from rooms import MapDecodeError, decode_frame, model_iv, rooms_from_map_json  # noqa: E402
 from dreame.types import (  # noqa: E402
     DreameVacuumChargingStatus,
     DreameVacuumErrorCode,
@@ -42,6 +47,17 @@ LOGIN_DEBOUNCE_S = 30
 POLL_INTERVAL_S = 600
 # Délai minimal entre deux relectures automatiques des pièces (sur changement de carte).
 ROOMS_REFRESH_S = 3600
+# Délai minimal entre deux demandes de carte complète sur événement MQTT 6.3.
+MAP_REFRESH_S = 300
+# Délai minimal entre deux images tirées des trames 6.1 reçues par MQTT.
+MAP_LIVE_S = 30
+# Noms des types de pièce, comme room_type de core/config/labels.php.
+ROOM_TYPES = {
+    0: "Pièce", 1: "Salon", 2: "Chambre principale", 3: "Bureau", 4: "Cuisine",
+    5: "Salle à manger", 6: "Salle de bain", 7: "Balcon", 8: "Couloir", 9: "Buanderie",
+    10: "Dressing", 11: "Salle de réunion", 12: "Bureau", 13: "Salle de sport",
+    14: "Salle de jeux", 15: "Chambre",
+}
 # Statut « nettoyage de pièces » et propriété « paramètres de nettoyage » (types.py)
 SEGMENT_CLEANING_STATUS = 18
 
@@ -68,6 +84,17 @@ def mask(value, keep: int = 4) -> str:
     return s[:keep] + "*" * max(0, len(s) - keep)
 
 
+def room_label(room: dict) -> str:
+    """Même règle que mydreame::roomName (PHP)."""
+    if room.get("name"):
+        return str(room["name"]).strip()
+    kind = int(room.get("type") or 0)
+    if kind == 0 or kind not in ROOM_TYPES:
+        return f"Pièce {room.get('id')}"
+    index = int(room.get("index") or 0)
+    return f"{ROOM_TYPES[kind]} {index + 1}" if index > 0 else ROOM_TYPES[kind]
+
+
 def enum_name(enum: type[IntEnum], value) -> str:
     try:
         return enum(int(value)).name
@@ -87,6 +114,9 @@ class Robot:
         self.rooms: list[dict] | None = None
         self.rooms_time = 0.0
         self.customized_cleaning = False
+        self.saved_frame: Frame | None = None  # carte enregistrée (rism), qui porte les pièces
+        self.map_time = 0.0
+        self.live_map_time = 0.0
 
 
 class MyDreameDaemon(BaseDaemon):
@@ -98,6 +128,7 @@ class MyDreameDaemon(BaseDaemon):
         self._login_time = 0.0
         self._login_lock = asyncio.Lock()
         self._robots: dict[str, Robot] = {}
+        self._map_dir: str | None = None
 
     async def on_start(self):
         self._logger.info("Démon mydreame démarré, en attente du compte Dreamehome")
@@ -105,15 +136,17 @@ class MyDreameDaemon(BaseDaemon):
     async def on_message(self, message: dict):
         action = message.get("action")
         if action == "login":
+            if message.get("map_dir"):
+                self._map_dir = str(message["map_dir"])
             await self._login(message.get("email", ""), message.get("password", ""), message.get("region", "eu"))
         elif action == "list_devices":
             await self._send_devices()
-        elif action in ("get_rooms", "clean_rooms"):
+        elif action in ("get_rooms", "get_map", "clean_rooms"):
             robot = self._robots.get(str(message.get("did", "")))
             if robot is None:
                 self._logger.warning("Commande pour un robot non suivi : %s", mask(message.get("did")))
-            elif action == "get_rooms":
-                await self._fetch_rooms(robot)
+            elif action in ("get_rooms", "get_map"):
+                await self._fetch_map(robot)
             else:
                 await self._clean_rooms(robot, message.get("rooms") or [], int(message.get("repeat") or 1))
         elif action in ("action", "set_property"):
@@ -247,7 +280,7 @@ class MyDreameDaemon(BaseDaemon):
         custom = await self._send(robot, "get_properties", [{"did": did, "siid": 4, "piid": 26}])
         robot.customized_cleaning = isinstance(custom, list) and bool(custom) and custom[0].get("code") == 0
         robot.poll_task = asyncio.create_task(self._poll(robot))
-        await self._fetch_rooms(robot)
+        await self._fetch_map(robot)
 
     async def _poll(self, robot: Robot) -> None:
         try:
@@ -308,34 +341,42 @@ class MyDreameDaemon(BaseDaemon):
             return
         for item in data.get("params") or []:
             if isinstance(item, dict) and "value" in item:
-                await self._publish(robot, item.get("siid"), item.get("piid"), item["value"])
-                # 6.3 = nouvelle carte disponible : on relit les pièces de temps en temps
-                if (item.get("siid"), item.get("piid")) == (6, 3) and (
-                    robot.rooms is None or time.monotonic() - robot.rooms_time > ROOMS_REFRESH_S
+                key = (item.get("siid"), item.get("piid"))
+                await self._publish(robot, key[0], key[1], item["value"])
+                # 6.3 = nouvelle carte enregistrée sur le cloud : on la relit de temps en temps
+                if key == (6, 3) and (
+                    robot.rooms is None
+                    or time.monotonic() - robot.rooms_time > ROOMS_REFRESH_S
+                    or time.monotonic() - robot.map_time > MAP_REFRESH_S
                 ):
-                    await self._fetch_rooms(robot)
+                    await self._fetch_map(robot)
+                # 6.1 = trame de carte poussée par le robot : image directe si trame complète
+                elif key == (6, 1) and time.monotonic() - robot.live_map_time > MAP_LIVE_S:
+                    await self._live_map(robot, str(item["value"]))
 
     # ------------------------------------------------------------------ pièces
 
-    async def _fetch_rooms(self, robot: Robot) -> None:
-        robot.rooms_time = time.monotonic()
+    async def _fetch_map(self, robot: Robot) -> None:
+        """Demande une carte complète : liste des pièces et image."""
+        robot.rooms_time = robot.map_time = time.monotonic()
         try:
-            rooms = await asyncio.get_running_loop().run_in_executor(None, self._read_rooms, robot)
+            rooms, png = await asyncio.get_running_loop().run_in_executor(None, self._read_map, robot)
         except MapDecodeError as ex:
-            self._logger.warning("Pièces de %s illisibles : %s", mask(robot.did), ex)
+            self._logger.warning("Carte de %s illisible : %s", mask(robot.did), ex)
             return
         except Exception as ex:  # noqa: BLE001
-            self._logger.warning("Lecture des pièces de %s impossible : %s", mask(robot.did), ex)
+            self._logger.warning("Lecture de la carte de %s impossible : %s", mask(robot.did), ex)
             return
         if rooms is None:
             self._logger.info("Aucune liste de pièces dans la carte de %s", mask(robot.did))
-            return
-        robot.rooms = rooms
-        self._logger.info("%d pièce(s) pour %s", len(rooms), mask(robot.did))
-        await self.add_change(f"devices::{robot.did}::rooms", rooms)
+        else:
+            robot.rooms = rooms
+            self._logger.info("%d pièce(s) pour %s", len(rooms), mask(robot.did))
+            await self.add_change(f"devices::{robot.did}::rooms", rooms)
+        await self._store_map(robot, png)
 
-    def _read_rooms(self, robot: Robot) -> list[dict] | None:
-        """Demande une carte complète au robot et en extrait les pièces (appel bloquant)."""
+    def _read_map(self, robot: Robot) -> tuple[list[dict] | None, bytes | None]:
+        """Demande une carte complète au robot, en extrait les pièces et l'image (appel bloquant)."""
         request = json.dumps({"req_type": 1, "frame_type": "I", "force_type": 1}, separators=(",", ":"))
         result = robot.cloud.send(
             "action", {"did": robot.did, "siid": 6, "aiid": 1, "in": [{"piid": 2, "value": request}]}
@@ -359,11 +400,67 @@ class MyDreameDaemon(BaseDaemon):
                 raw = content.decode(errors="replace") + (f",{key}" if key else "")
         if raw is None:
             raise MapDecodeError("le robot n'a renvoyé aucune carte")
-        payload = decode_map_json(raw, model_iv(robot.model))
+        binary, payload = decode_frame(raw, model_iv(robot.model))
         rooms = rooms_from_map_json(payload)
         if rooms is None:
             self._logger.info("Champs de la carte sans pièces : %s", sorted(payload.keys()))
-        return rooms
+        else:
+            robot.rooms = rooms  # pour les noms affichés sur l'image
+        current = Frame(binary, payload)
+        if isinstance(payload.get("rism"), str):
+            try:
+                robot.saved_frame = Frame(*decode_frame(payload["rism"]))
+            except MapDecodeError as ex:
+                self._logger.warning("Carte enregistrée de %s illisible : %s", mask(robot.did), ex)
+        return rooms, self._render(robot, current)
+
+    def _render(self, robot: Robot, current: Frame) -> bytes | None:
+        try:
+            return render_png(current, robot.saved_frame, robot.rooms, room_label)
+        except Exception as ex:  # noqa: BLE001
+            self._logger.warning("Image de la carte de %s impossible : %s", mask(robot.did), ex)
+            return None
+
+    async def _live_map(self, robot: Robot, raw: str) -> None:
+        robot.live_map_time = time.monotonic()
+        loop = asyncio.get_running_loop()
+
+        def build() -> bytes | None:
+            binary, payload = decode_frame(raw, model_iv(robot.model))
+            frame = Frame(binary, payload)
+            # Les trames P ne contiennent que les changements : on ne sait pas les fusionner.
+            if not frame.is_full:
+                return None
+            if isinstance(payload.get("rism"), str):
+                robot.saved_frame = Frame(*decode_frame(payload["rism"]))
+            return self._render(robot, frame)
+
+        try:
+            png = await loop.run_in_executor(None, build)
+        except Exception as ex:  # noqa: BLE001
+            self._logger.debug("Trame de carte MQTT ignorée : %s", ex)
+            return
+        if png is not None:
+            await self._store_map(robot, png)
+
+    async def _store_map(self, robot: Robot, png: bytes | None) -> None:
+        if png is None:
+            return
+        if not self._map_dir:
+            self._logger.warning("Dossier des cartes inconnu : image non enregistrée")
+            return
+        path = os.path.join(self._map_dir, f"map_{robot.did}.png")
+        try:
+            os.makedirs(self._map_dir, exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "wb") as handle:
+                handle.write(png)
+            os.replace(tmp, path)
+        except OSError as ex:
+            self._logger.warning("Écriture de la carte impossible : %s", ex)
+            return
+        self._logger.debug("Carte de %s enregistrée (%d octets)", mask(robot.did), len(png))
+        await self.add_change(f"devices::{robot.did}::map_time", int(time.time()))
 
     async def _clean_rooms(self, robot: Robot, room_ids: list, repeat: int) -> None:
         ids = [int(r) for r in room_ids]

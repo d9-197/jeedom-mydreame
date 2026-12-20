@@ -46,8 +46,8 @@ class MapDecodeError(Exception):
     pass
 
 
-def decode_map_json(raw: str, iv: str | None = None) -> dict:
-    """Décode une trame de carte et renvoie son JSON. Lève MapDecodeError sinon."""
+def decode_frame(raw: str, iv: str | None = None) -> tuple[bytes, dict]:
+    """Décode une trame de carte : (données binaires décompressées, JSON). Lève MapDecodeError."""
     data = raw.strip().replace("_", "/").replace("-", "+")
     key = None
     if "," in data:
@@ -74,11 +74,16 @@ def decode_map_json(raw: str, iv: str | None = None) -> dict:
     width, height = struct.unpack_from("<HH", binary, 19)
     image_end = HEADER_SIZE + width * height
     if len(binary) <= image_end:
-        return {}
+        return binary, {}
     try:
-        return json.loads(binary[image_end:].decode("utf-8"))
+        return binary, json.loads(binary[image_end:].decode("utf-8"))
     except Exception as ex:  # noqa: BLE001
         raise MapDecodeError(f"JSON : {ex}") from ex
+
+
+def decode_map_json(raw: str, iv: str | None = None) -> dict:
+    """Décode une trame de carte et renvoie son JSON. Lève MapDecodeError sinon."""
+    return decode_frame(raw, iv)[1]
 
 
 def rooms_from_map_json(payload: dict) -> list[dict] | None:
