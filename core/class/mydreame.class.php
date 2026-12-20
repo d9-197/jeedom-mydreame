@@ -146,6 +146,14 @@ class mydreame extends eqLogic {
      * Messages reçus du démon (voir core/php/jeeMydreame.php).
      */
     public static function handleDaemonMessage(array $message) {
+        if (isset($message['devices']) && is_array($message['devices'])) {
+            foreach ($message['devices'] as $did => $values) {
+                $eqLogic = self::byLogicalId((string) $did, __CLASS__);
+                if (is_object($eqLogic) && $eqLogic->getIsEnable() && is_array($values)) {
+                    $eqLogic->applyDaemonValues($values);
+                }
+            }
+        }
         if (isset($message['account'])) {
             $account = $message['account'];
             $status = isset($account['status']) ? $account['status'] : 'unknown';
@@ -161,6 +169,83 @@ class mydreame extends eqLogic {
             } else {
                 message::removeAll(__CLASS__, 'authFailed');
             }
+        }
+    }
+
+    /*     * ************************* États ****************************** */
+
+    // Propriétés à libellé : le démon envoie <clé> (code) et <clé>_name (nom Tasshack).
+    const ENUM_KEYS = array('state', 'status', 'error', 'charging_status', 'suction_level', 'water_volume');
+    const VALUE_KEYS = array('online', 'battery', 'cleaning_time', 'cleaned_area', 'main_brush_left', 'side_brush_left', 'filter_left');
+
+    private static $labels = null;
+
+    /**
+     * Libellé français d'un nom d'énumération ; à défaut, le nom mis en forme.
+     */
+    public static function label($group, $name) {
+        if (self::$labels === null) {
+            self::$labels = include __DIR__ . '/../config/labels.php';
+        }
+        if (isset(self::$labels[$group][$name])) {
+            return self::$labels[$group][$name];
+        }
+        return ucfirst(strtolower(str_replace('_', ' ', (string) $name)));
+    }
+
+    public function applyDaemonValues(array $values) {
+        foreach ($values as $key => $value) {
+            if (in_array($key, self::VALUE_KEYS)) {
+                $this->checkAndUpdateCmd($key, $value);
+            } elseif (in_array($key, self::ENUM_KEYS)) {
+                $this->checkAndUpdateCmd($key . '_code', $value);
+                if ($key == 'charging_status') {
+                    // 1 = en charge (DreameVacuumChargingStatus.CHARGING)
+                    $this->checkAndUpdateCmd('charging', intval($value) == 1 ? 1 : 0);
+                }
+            } elseif (substr($key, -5) == '_name' && in_array(substr($key, 0, -5), self::ENUM_KEYS)) {
+                $group = substr($key, 0, -5);
+                $this->checkAndUpdateCmd($group, self::label($group, $value));
+            }
+        }
+    }
+
+    /*     * ************************* Équipement *************************** */
+
+    public function postSave() {
+        $definitions = json_decode(file_get_contents(__DIR__ . '/../config/commands.json'), true);
+        if (!is_array($definitions)) {
+            log::add(__CLASS__, 'error', 'core/config/commands.json illisible');
+            return;
+        }
+        $order = 0;
+        foreach ($definitions as $def) {
+            $cmd = $this->getCmd(null, $def['logicalId']);
+            if (is_object($cmd)) {
+                continue;
+            }
+            $cmd = new mydreameCmd();
+            $cmd->setEqLogic_id($this->getId());
+            $cmd->setLogicalId($def['logicalId']);
+            $cmd->setName(__($def['name'], __FILE__));
+            $cmd->setType($def['type']);
+            $cmd->setSubType($def['subType']);
+            $cmd->setIsVisible(isset($def['isVisible']) ? $def['isVisible'] : 1);
+            $cmd->setIsHistorized(isset($def['isHistorized']) ? $def['isHistorized'] : 0);
+            if (isset($def['unite'])) {
+                $cmd->setUnite($def['unite']);
+            }
+            if (isset($def['generic_type'])) {
+                $cmd->setGeneric_type($def['generic_type']);
+            }
+            if (isset($def['minValue'])) {
+                $cmd->setConfiguration('minValue', $def['minValue']);
+            }
+            if (isset($def['maxValue'])) {
+                $cmd->setConfiguration('maxValue', $def['maxValue']);
+            }
+            $cmd->setOrder($order++);
+            $cmd->save();
         }
     }
 
@@ -278,6 +363,13 @@ class mydreameCmd extends cmd {
     }
 
     public function execute($_options = array()) {
-        // Les commandes d'action arrivent en phase 4.
+        $eqLogic = $this->getEqLogic();
+        switch ($this->getLogicalId()) {
+            case 'refresh':
+                if (!mydreame::sendToDaemon(array('action' => 'refresh', 'did' => $eqLogic->getLogicalId()))) {
+                    throw new Exception(__('Le démon ne répond pas', __FILE__));
+                }
+                break;
+        }
     }
 }

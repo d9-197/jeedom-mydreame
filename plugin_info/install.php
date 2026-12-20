@@ -28,6 +28,10 @@ function mydreame_install() {
 
 function mydreame_update() {
     mydreame_install();
+    // Crée les commandes ajoutées par la nouvelle version sur les équipements existants.
+    foreach (eqLogic::byType('mydreame') as $eqLogic) {
+        $eqLogic->save();
+    }
 }
 
 function mydreame_remove() {

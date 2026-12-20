@@ -5,8 +5,9 @@ de Tasshack/dreame-vacuum (voir dreame/README.md) et dialogue avec Jeedom :
   - Jeedom -> démon : messages JSON sur le socket (bibliothèque jeedomdaemon),
   - démon -> Jeedom : POST JSON sur core/php/jeeMydreame.php.
 
-Phases 1 et 2 : connexion au compte et liste des appareils. Les états des robots
-(MQTT) et les actions arrivent dans les phases suivantes.
+Messages envoyés à Jeedom :
+  {"account": {"status": ..., "devices": [...]}}
+  {"devices": {"<did>": {"battery": 100, "state": 13, "state_name": "CHARGING_COMPLETED", ...}}}
 """
 
 from __future__ import annotations
@@ -15,16 +16,44 @@ import asyncio
 import hashlib
 import os
 import sys
+from enum import IntEnum
 
 from jeedomdaemon.base_daemon import BaseDaemon
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dreame.protocol import DreameVacuumDreameHomeCloudProtocol  # noqa: E402
+from dreame.types import (  # noqa: E402
+    DreameVacuumChargingStatus,
+    DreameVacuumErrorCode,
+    DreameVacuumState,
+    DreameVacuumStatus,
+    DreameVacuumSuctionLevel,
+    DreameVacuumWaterVolume,
+)
 
 # Délai minimal entre deux connexions avec les mêmes identifiants : Jeedom
 # enregistre chaque clé de configuration séparément et peut envoyer plusieurs
 # demandes de connexion à la suite.
 LOGIN_DEBOUNCE_S = 30
+# Relecture complète des propriétés, en plus des événements MQTT.
+POLL_INTERVAL_S = 600
+
+# (siid, piid) -> (clé envoyée à Jeedom, enum Tasshack pour le libellé ou None)
+# Identifiants MIoT tirés de dreame/types.py (DreameVacuumProperty).
+PROPERTIES: dict[tuple[int, int], tuple[str, type[IntEnum] | None]] = {
+    (2, 1): ("state", DreameVacuumState),
+    (2, 2): ("error", DreameVacuumErrorCode),
+    (3, 1): ("battery", None),
+    (3, 2): ("charging_status", DreameVacuumChargingStatus),
+    (4, 1): ("status", DreameVacuumStatus),
+    (4, 2): ("cleaning_time", None),
+    (4, 3): ("cleaned_area", None),
+    (4, 4): ("suction_level", DreameVacuumSuctionLevel),
+    (4, 5): ("water_volume", DreameVacuumWaterVolume),
+    (9, 2): ("main_brush_left", None),
+    (10, 2): ("side_brush_left", None),
+    (11, 1): ("filter_left", None),
+}
 
 
 def mask(value, keep: int = 4) -> str:
@@ -32,13 +61,32 @@ def mask(value, keep: int = 4) -> str:
     return s[:keep] + "*" * max(0, len(s) - keep)
 
 
+def enum_name(enum: type[IntEnum], value) -> str:
+    try:
+        return enum(int(value)).name
+    except (ValueError, TypeError):
+        return "UNKNOWN"
+
+
+class Robot:
+    """Un robot suivi : sa session cloud (HTTP + MQTT) et sa tâche de relecture."""
+
+    def __init__(self, did: str, model: str, cloud: DreameVacuumDreameHomeCloudProtocol) -> None:
+        self.did = did
+        self.model = model
+        self.cloud = cloud
+        self.poll_task: asyncio.Task | None = None
+
+
 class MyDreameDaemon(BaseDaemon):
     def __init__(self) -> None:
         super().__init__(on_start_cb=self.on_start, on_message_cb=self.on_message, on_stop_cb=self.on_stop)
         self._cloud: DreameVacuumDreameHomeCloudProtocol | None = None
+        self._credentials: tuple[str, str, str] | None = None
         self._login_fingerprint: str | None = None
         self._login_time = 0.0
         self._login_lock = asyncio.Lock()
+        self._robots: dict[str, Robot] = {}
 
     async def on_start(self):
         self._logger.info("Démon mydreame démarré, en attente du compte Dreamehome")
@@ -49,6 +97,12 @@ class MyDreameDaemon(BaseDaemon):
             await self._login(message.get("email", ""), message.get("password", ""), message.get("region", "eu"))
         elif action == "list_devices":
             await self._send_devices()
+        elif action == "refresh":
+            robot = self._robots.get(str(message.get("did", "")))
+            if robot is not None:
+                await self._read_properties(robot)
+            else:
+                self._logger.warning("Rafraîchissement demandé pour un robot non suivi : %s", mask(message.get("did")))
         else:
             self._logger.warning("Action inconnue : %s", action)
 
@@ -91,18 +145,25 @@ class MyDreameDaemon(BaseDaemon):
                 return
 
             self._cloud = cloud
+            self._credentials = (email, password, region)
             self._login_fingerprint = fingerprint
             self._login_time = loop.time()
 
-            await self._send_devices()
+            devices = await self._send_devices()
+            for device in devices:
+                if ".vacuum." in str(device.get("model", "")):
+                    await self._watch(device["did"], device["model"])
 
-    async def _send_devices(self) -> None:
+    async def _send_devices(self) -> list[dict]:
         if self._cloud is None:
             await self.send_to_jeedom({"account": {"status": "not_connected"}})
-            return
+            return []
         devices = await asyncio.get_running_loop().run_in_executor(None, self._list_devices)
         self._logger.info("Connecté, %d appareil(s) sur le compte", len(devices))
         await self.send_to_jeedom({"account": {"status": "connected", "devices": devices}})
+        for device in devices:
+            await self.add_change(f"devices::{device['did']}::online", bool(device.get("online")))
+        return devices
 
     def _list_devices(self) -> list[dict]:
         data = self._cloud.get_devices() if self._cloud else None
@@ -122,15 +183,103 @@ class MyDreameDaemon(BaseDaemon):
             self._logger.debug("Appareil %s : %s", mask(d.get("did")), d.get("model"))
         return devices
 
-    async def _disconnect(self) -> None:
-        if self._cloud is None:
+    # ------------------------------------------------------------------ robots
+
+    async def _watch(self, did: str, model: str) -> None:
+        """Ouvre la session MQTT d'un robot, lit ses propriétés et lance la relecture périodique."""
+        if did in self._robots or self._credentials is None:
             return
-        cloud, self._cloud = self._cloud, None
-        self._login_fingerprint = None
+        loop = asyncio.get_running_loop()
+
+        # Le premier robot réutilise la session du compte. Les suivants ouvrent leur
+        # propre session (Tasshack gère un robot par session MQTT) avec le mot de passe,
+        # pour ne pas partager un même refresh token entre deux sessions.
+        if not any(r.cloud is self._cloud for r in self._robots.values()):
+            cloud = self._cloud
+        else:
+            email, password, region = self._credentials
+            cloud = DreameVacuumDreameHomeCloudProtocol(email, password, "dreame", region)
+            if not await loop.run_in_executor(None, cloud.login):
+                self._logger.error("Connexion impossible pour le robot %s", mask(did))
+                return
+
+        robot = Robot(did, model, cloud)
+        self._robots[did] = robot
+        cloud._did = did  # même usage que Tasshack (device.py)
+
+        def on_message(data) -> None:  # appelé depuis un thread de paho-mqtt
+            asyncio.run_coroutine_threadsafe(self._on_mqtt(robot, data), loop)
+
+        def on_connected() -> None:
+            self._logger.info("MQTT connecté pour le robot %s", mask(did))
+
+        info = await loop.run_in_executor(None, lambda: cloud.connect(on_message, on_connected))
+        if info is None:
+            self._logger.warning("Infos du robot %s indisponibles, MQTT non démarré", mask(did))
+        await self._read_properties(robot)
+        robot.poll_task = asyncio.create_task(self._poll(robot))
+
+    async def _poll(self, robot: Robot) -> None:
         try:
-            await asyncio.get_running_loop().run_in_executor(None, cloud.disconnect)
+            while True:
+                await asyncio.sleep(POLL_INTERVAL_S)
+                await self._read_properties(robot)
+        except asyncio.CancelledError:
+            pass
+
+    async def _read_properties(self, robot: Robot) -> None:
+        params = [{"did": robot.did, "siid": s, "piid": p} for (s, p) in PROPERTIES]
+        loop = asyncio.get_running_loop()
+        try:
+            result = await loop.run_in_executor(None, lambda: robot.cloud.send("get_properties", params))
         except Exception as ex:  # noqa: BLE001
-            self._logger.debug("Déconnexion : %s", ex)
+            self._logger.warning("Lecture des propriétés de %s impossible : %s", mask(robot.did), ex)
+            return
+        if not isinstance(result, list):
+            self._logger.warning("Lecture des propriétés de %s : pas de réponse", mask(robot.did))
+            await self.add_change(f"devices::{robot.did}::online", False)
+            return
+        await self.add_change(f"devices::{robot.did}::online", True)
+        for item in result:
+            if isinstance(item, dict) and item.get("code", 0) == 0 and "value" in item:
+                await self._publish(robot, item.get("siid"), item.get("piid"), item["value"])
+
+    async def _on_mqtt(self, robot: Robot, data) -> None:
+        if not isinstance(data, dict) or data.get("method") != "properties_changed":
+            return
+        for item in data.get("params") or []:
+            if isinstance(item, dict) and "value" in item:
+                await self._publish(robot, item.get("siid"), item.get("piid"), item["value"])
+
+    async def _publish(self, robot: Robot, siid, piid, value) -> None:
+        mapping = PROPERTIES.get((siid, piid))
+        if mapping is None:
+            return
+        key, enum = mapping
+        base = f"devices::{robot.did}::{key}"
+        await self.add_change(base, value)
+        if enum is not None:
+            await self.add_change(f"{base}_name", enum_name(enum, value))
+
+    # ------------------------------------------------------------------ arrêt
+
+    async def _disconnect(self) -> None:
+        loop = asyncio.get_running_loop()
+        clouds = {id(r.cloud): r.cloud for r in self._robots.values()}
+        if self._cloud is not None:
+            clouds[id(self._cloud)] = self._cloud
+        for robot in self._robots.values():
+            if robot.poll_task is not None:
+                robot.poll_task.cancel()
+        self._robots = {}
+        self._cloud = None
+        self._credentials = None
+        self._login_fingerprint = None
+        for cloud in clouds.values():
+            try:
+                await loop.run_in_executor(None, cloud.disconnect)
+            except Exception as ex:  # noqa: BLE001
+                self._logger.debug("Déconnexion : %s", ex)
 
 
 if __name__ == "__main__":
