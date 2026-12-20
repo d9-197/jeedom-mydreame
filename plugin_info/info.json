@@ -8,7 +8,7 @@
 	"licence": "AGPL",
 	"author": "Duke 9",
 	"require": "4.4",
-	"category": "automation",
+	"category": "devicecommunication",
 	"hasDependency": true,
 	"hasOwnDeamon": true,
 	"maxDependancyInstallTime": 30,
