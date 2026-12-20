@@ -14,14 +14,17 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import sys
+import time
 from enum import IntEnum
 
 from jeedomdaemon.base_daemon import BaseDaemon
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dreame.protocol import DreameVacuumDreameHomeCloudProtocol  # noqa: E402
+from rooms import MapDecodeError, decode_map_json, model_iv, rooms_from_map_json  # noqa: E402
 from dreame.types import (  # noqa: E402
     DreameVacuumChargingStatus,
     DreameVacuumErrorCode,
@@ -37,6 +40,10 @@ from dreame.types import (  # noqa: E402
 LOGIN_DEBOUNCE_S = 30
 # Relecture complète des propriétés, en plus des événements MQTT.
 POLL_INTERVAL_S = 600
+# Délai minimal entre deux relectures automatiques des pièces (sur changement de carte).
+ROOMS_REFRESH_S = 3600
+# Statut « nettoyage de pièces » et propriété « paramètres de nettoyage » (types.py)
+SEGMENT_CLEANING_STATUS = 18
 
 # (siid, piid) -> (clé envoyée à Jeedom, enum Tasshack pour le libellé ou None)
 # Identifiants MIoT tirés de dreame/types.py (DreameVacuumProperty).
@@ -76,6 +83,10 @@ class Robot:
         self.model = model
         self.cloud = cloud
         self.poll_task: asyncio.Task | None = None
+        self.props: dict[str, object] = {}
+        self.rooms: list[dict] | None = None
+        self.rooms_time = 0.0
+        self.customized_cleaning = False
 
 
 class MyDreameDaemon(BaseDaemon):
@@ -97,6 +108,14 @@ class MyDreameDaemon(BaseDaemon):
             await self._login(message.get("email", ""), message.get("password", ""), message.get("region", "eu"))
         elif action == "list_devices":
             await self._send_devices()
+        elif action in ("get_rooms", "clean_rooms"):
+            robot = self._robots.get(str(message.get("did", "")))
+            if robot is None:
+                self._logger.warning("Commande pour un robot non suivi : %s", mask(message.get("did")))
+            elif action == "get_rooms":
+                await self._fetch_rooms(robot)
+            else:
+                await self._clean_rooms(robot, message.get("rooms") or [], int(message.get("repeat") or 1))
         elif action in ("action", "set_property"):
             robot = self._robots.get(str(message.get("did", "")))
             if robot is None:
@@ -225,7 +244,10 @@ class MyDreameDaemon(BaseDaemon):
         if info is None:
             self._logger.warning("Infos du robot %s indisponibles, MQTT non démarré", mask(did))
         await self._read_properties(robot)
+        custom = await self._send(robot, "get_properties", [{"did": did, "siid": 4, "piid": 26}])
+        robot.customized_cleaning = isinstance(custom, list) and bool(custom) and custom[0].get("code") == 0
         robot.poll_task = asyncio.create_task(self._poll(robot))
+        await self._fetch_rooms(robot)
 
     async def _poll(self, robot: Robot) -> None:
         try:
@@ -287,12 +309,82 @@ class MyDreameDaemon(BaseDaemon):
         for item in data.get("params") or []:
             if isinstance(item, dict) and "value" in item:
                 await self._publish(robot, item.get("siid"), item.get("piid"), item["value"])
+                # 6.3 = nouvelle carte disponible : on relit les pièces de temps en temps
+                if (item.get("siid"), item.get("piid")) == (6, 3) and (
+                    robot.rooms is None or time.monotonic() - robot.rooms_time > ROOMS_REFRESH_S
+                ):
+                    await self._fetch_rooms(robot)
+
+    # ------------------------------------------------------------------ pièces
+
+    async def _fetch_rooms(self, robot: Robot) -> None:
+        robot.rooms_time = time.monotonic()
+        try:
+            rooms = await asyncio.get_running_loop().run_in_executor(None, self._read_rooms, robot)
+        except MapDecodeError as ex:
+            self._logger.warning("Pièces de %s illisibles : %s", mask(robot.did), ex)
+            return
+        except Exception as ex:  # noqa: BLE001
+            self._logger.warning("Lecture des pièces de %s impossible : %s", mask(robot.did), ex)
+            return
+        if rooms is None:
+            self._logger.info("Aucune liste de pièces dans la carte de %s", mask(robot.did))
+            return
+        robot.rooms = rooms
+        self._logger.info("%d pièce(s) pour %s", len(rooms), mask(robot.did))
+        await self.add_change(f"devices::{robot.did}::rooms", rooms)
+
+    def _read_rooms(self, robot: Robot) -> list[dict] | None:
+        """Demande une carte complète au robot et en extrait les pièces (appel bloquant)."""
+        request = json.dumps({"req_type": 1, "frame_type": "I", "force_type": 1}, separators=(",", ":"))
+        result = robot.cloud.send(
+            "action", {"did": robot.did, "siid": 6, "aiid": 1, "in": [{"piid": 2, "value": request}]}
+        )
+        if not isinstance(result, dict) or result.get("code") != 0:
+            raise MapDecodeError(f"demande de carte refusée : {result}")
+        raw = None
+        for prop in result.get("out") or []:
+            value = prop.get("value")
+            if not value:
+                continue
+            if prop.get("piid") == 1:
+                raw = str(value)
+            elif prop.get("piid") == 3 and raw is None:
+                object_name = str(value)
+                name, _, key = object_name.partition(",")
+                url = robot.cloud.get_interim_file_url(name)
+                content = robot.cloud.get_file(url) if url else None
+                if not content:
+                    raise MapDecodeError("fichier de carte non téléchargé")
+                raw = content.decode(errors="replace") + (f",{key}" if key else "")
+        if raw is None:
+            raise MapDecodeError("le robot n'a renvoyé aucune carte")
+        return rooms_from_map_json(decode_map_json(raw, model_iv(robot.model)))
+
+    async def _clean_rooms(self, robot: Robot, room_ids: list, repeat: int) -> None:
+        ids = [int(r) for r in room_ids]
+        if not ids:
+            self._logger.warning("Nettoyage de pièces demandé sans pièce")
+            return
+        suction = int(robot.props.get("suction_level", 1))
+        water = int(robot.props.get("water_volume", 2))
+        # Dernier champ : 1 si le robot gère le nettoyage personnalisé (propriété 4.26),
+        # sinon l'ordre de passage (même règle que Tasshack, device.clean_segment).
+        selects = [
+            [room_id, max(1, repeat), suction, water, 1 if robot.customized_cleaning else index + 1]
+            for index, room_id in enumerate(ids)
+        ]
+        parameters = json.dumps({"selects": selects}, separators=(",", ":"))
+        await self._call_action(
+            robot, 4, 1, [{"piid": 1, "value": SEGMENT_CLEANING_STATUS}, {"piid": 10, "value": parameters}]
+        )
 
     async def _publish(self, robot: Robot, siid, piid, value) -> None:
         mapping = PROPERTIES.get((siid, piid))
         if mapping is None:
             return
         key, enum = mapping
+        robot.props[key] = value
         base = f"devices::{robot.did}::{key}"
         await self.add_change(base, value)
         if enum is not None:

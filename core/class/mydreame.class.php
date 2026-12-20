@@ -195,7 +195,9 @@ class mydreame extends eqLogic {
 
     public function applyDaemonValues(array $values) {
         foreach ($values as $key => $value) {
-            if (in_array($key, self::VALUE_KEYS)) {
+            if ($key == 'rooms' && is_array($value)) {
+                $this->updateRooms($value);
+            } elseif (in_array($key, self::VALUE_KEYS)) {
                 $this->checkAndUpdateCmd($key, $value);
             } elseif (in_array($key, self::ENUM_KEYS)) {
                 $this->checkAndUpdateCmd($key . '_code', $value);
@@ -208,6 +210,75 @@ class mydreame extends eqLogic {
                 $this->checkAndUpdateCmd($group, self::label($group, $value));
             }
         }
+    }
+
+    /*     * ************************* Pièces ****************************** */
+
+    /**
+     * Nom affiché d'une pièce : nom donné dans l'app, sinon son type (« Chambre 2 »).
+     */
+    public static function roomName(array $room) {
+        if (isset($room['name']) && trim((string) $room['name']) !== '') {
+            return trim((string) $room['name']);
+        }
+        $type = isset($room['type']) ? intval($room['type']) : 0;
+        if ($type == 0) {
+            return 'Pièce ' . intval($room['id']);
+        }
+        $name = self::label('room_type', $type);
+        $index = isset($room['index']) ? intval($room['index']) : 0;
+        return $index > 0 ? $name . ' ' . ($index + 1) : $name;
+    }
+
+    public function updateRooms(array $rooms) {
+        $list = array();
+        $listValue = array();
+        foreach ($rooms as $room) {
+            if (!isset($room['id'])) {
+                continue;
+            }
+            $name = self::roomName($room);
+            $list[] = array('id' => intval($room['id']), 'name' => $name);
+            $listValue[] = intval($room['id']) . '|' . str_replace(array('|', ';'), ' ', $name);
+        }
+        $this->setConfiguration('rooms', $list);
+        $this->save(true);
+        $cmd = $this->getCmd('action', 'clean_room');
+        if (is_object($cmd)) {
+            $cmd->setConfiguration('listValue', implode(';', $listValue));
+            $cmd->save();
+        }
+        $this->checkAndUpdateCmd('rooms', implode(', ', array_map(function ($r) {
+            return $r['name'] . ' (' . $r['id'] . ')';
+        }, $list)));
+        log::add(__CLASS__, 'info', $this->getHumanName() . ' : ' . count($list) . ' pièce(s)');
+    }
+
+    /**
+     * Identifiants de pièce à partir d'un texte « Salon, Cuisine » ou « 1, 3 ».
+     */
+    public function resolveRooms($text) {
+        $rooms = $this->getConfiguration('rooms', array());
+        $ids = array();
+        foreach (preg_split('/[,;]/', (string) $text) as $part) {
+            $part = trim($part);
+            if ($part === '') {
+                continue;
+            }
+            $found = null;
+            foreach ($rooms as $room) {
+                if (ctype_digit($part) && intval($part) == $room['id']) {
+                    $found = $room['id'];
+                } elseif (mb_strtolower($part) == mb_strtolower($room['name'])) {
+                    $found = $room['id'];
+                }
+            }
+            if ($found === null) {
+                throw new Exception(__('Pièce inconnue', __FILE__) . ' : ' . $part);
+            }
+            $ids[] = $found;
+        }
+        return $ids;
     }
 
     /*     * ************************* Équipement *************************** */
@@ -378,6 +449,22 @@ class mydreameCmd extends cmd {
         switch ($this->getLogicalId()) {
             case 'refresh':
                 $params = array('action' => 'refresh');
+                break;
+            case 'refresh_rooms':
+                $params = array('action' => 'get_rooms');
+                break;
+            case 'clean_room':
+                if (!isset($_options['select']) || $_options['select'] === '') {
+                    throw new Exception(__('Choisissez une pièce', __FILE__));
+                }
+                $params = array('action' => 'clean_rooms', 'rooms' => array(intval($_options['select'])));
+                break;
+            case 'clean_rooms':
+                $ids = $eqLogic->resolveRooms(isset($_options['message']) ? $_options['message'] : '');
+                if (count($ids) == 0) {
+                    throw new Exception(__('Indiquez au moins une pièce (nom ou numéro)', __FILE__));
+                }
+                $params = array('action' => 'clean_rooms', 'rooms' => $ids);
                 break;
             default:
                 $siid = $this->getConfiguration('siid');

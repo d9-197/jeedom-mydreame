@@ -26,5 +26,9 @@
   {"logicalId": "locate", "name": "Localiser", "type": "action", "subType": "other", "isVisible": 1, "siid": 7, "aiid": 1},
   {"logicalId": "set_suction_level", "name": "Régler la puissance", "type": "action", "subType": "select", "isVisible": 1, "siid": 4, "piid": 4, "listValue": "0|Silencieux;1|Standard;2|Fort;3|Turbo", "value": "suction_level_code"},
   {"logicalId": "set_water_volume", "name": "Régler le débit d'eau", "type": "action", "subType": "select", "isVisible": 1, "siid": 4, "piid": 5, "listValue": "1|Faible;2|Moyen;3|Élevé", "value": "water_volume_code"},
+  {"logicalId": "rooms", "name": "Pièces", "type": "info", "subType": "string", "isVisible": 0},
+  {"logicalId": "clean_room", "name": "Nettoyer une pièce", "type": "action", "subType": "select", "isVisible": 1, "listValue": ""},
+  {"logicalId": "clean_rooms", "name": "Nettoyer des pièces", "type": "action", "subType": "message", "isVisible": 0},
+  {"logicalId": "refresh_rooms", "name": "Relire les pièces", "type": "action", "subType": "other", "isVisible": 0},
   {"logicalId": "refresh", "name": "Rafraîchir", "type": "action", "subType": "other", "isVisible": 1}
 ]
