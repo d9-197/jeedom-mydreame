@@ -12,6 +12,15 @@
 	"hasDependency": true,
 	"hasOwnDeamon": true,
 	"maxDependancyInstallTime": 30,
-	"language": ["fr_FR", "en_US"],
-	"compatibility": ["rpi", "docker", "diy", "v4"]
+	"language": [
+		"fr_FR"
+	],
+	"compatibility": [
+		"rpi",
+		"docker",
+		"diy",
+		"v4"
+	],
+	"documentation": "https://github.com/d9-197/jeedom-mydreame/blob/claude/project-thread-8txi0w/docs/fr_FR/index.md",
+	"changelog": "https://github.com/d9-197/jeedom-mydreame/blob/claude/project-thread-8txi0w/docs/fr_FR/changelog.md"
 }

@@ -52,6 +52,48 @@ class mydreame extends eqLogic {
         return 'python3 ';
     }
 
+    /**
+     * Lignes du plugin dans la page Santé de Jeedom.
+     */
+    public static function health() {
+        $return = array();
+        $deamon = self::deamon_info();
+        $return[] = array(
+            'test' => __('Démon', __FILE__),
+            'result' => $deamon['state'] == 'ok' ? __('Démarré', __FILE__) : __('Arrêté', __FILE__),
+            'advice' => $deamon['state'] == 'ok' ? '' : __('Démarrez le démon depuis la page du plugin', __FILE__),
+            'state' => $deamon['state'] == 'ok',
+        );
+        $status = config::byKey('account_status', __CLASS__, 'stopped');
+        $advices = array(
+            'auth_failed' => __('Vérifiez e-mail, mot de passe et région dans la configuration', __FILE__),
+            'missing_credentials' => __('Renseignez le compte Dreamehome dans la configuration', __FILE__),
+            'error' => __('Consultez le log mydreame_daemon', __FILE__),
+            'not_connected' => __('Redémarrez le démon', __FILE__),
+        );
+        $return[] = array(
+            'test' => __('Compte Dreamehome', __FILE__),
+            'result' => $status,
+            'advice' => isset($advices[$status]) ? $advices[$status] : '',
+            'state' => $status == 'connected',
+        );
+        foreach (self::byType(__CLASS__, true) as $eqLogic) {
+            $online = $eqLogic->getCmd('info', 'online');
+            $value = is_object($online) ? $online->execCmd() : null;
+            $date = is_object($online) ? $online->getCollectDate() : '';
+            // Les propriétés sont relues toutes les 10 minutes : au-delà de 30, le suivi est arrêté.
+            $recent = $date != '' && (time() - strtotime($date)) < 1800;
+            $return[] = array(
+                'test' => $eqLogic->getHumanName(),
+                'result' => ($value ? __('En ligne', __FILE__) : __('Hors ligne', __FILE__))
+                    . ($date != '' ? ' (' . $date . ')' : ''),
+                'advice' => $recent ? '' : __('Aucune nouvelle du robot depuis plus de 30 minutes', __FILE__),
+                'state' => $value && $recent,
+            );
+        }
+        return $return;
+    }
+
     public static function getSocketPort() {
         return intval(config::byKey('socketport', __CLASS__, self::DEFAULT_SOCKET_PORT));
     }
