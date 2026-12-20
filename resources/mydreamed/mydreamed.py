@@ -359,7 +359,11 @@ class MyDreameDaemon(BaseDaemon):
                 raw = content.decode(errors="replace") + (f",{key}" if key else "")
         if raw is None:
             raise MapDecodeError("le robot n'a renvoyé aucune carte")
-        return rooms_from_map_json(decode_map_json(raw, model_iv(robot.model)))
+        payload = decode_map_json(raw, model_iv(robot.model))
+        rooms = rooms_from_map_json(payload)
+        if rooms is None:
+            self._logger.info("Champs de la carte sans pièces : %s", sorted(payload.keys()))
+        return rooms
 
     async def _clean_rooms(self, robot: Robot, room_ids: list, repeat: int) -> None:
         ids = [int(r) for r in room_ids]

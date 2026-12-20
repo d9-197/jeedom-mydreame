@@ -82,8 +82,15 @@ def decode_map_json(raw: str, iv: str | None = None) -> dict:
 
 
 def rooms_from_map_json(payload: dict) -> list[dict] | None:
-    """[{id, name, type, index}] d'après seg_inf, ou None si la trame n'en contient pas."""
+    """[{id, name, type, index}] d'après seg_inf, ou None si la trame n'en contient pas.
+
+    La carte courante ne porte pas toujours seg_inf : la carte enregistrée, qui
+    décrit les pièces, est alors incluse dans le champ « rism » (trame base64 non
+    chiffrée, cf. map.py de Tasshack, decode_saved_map).
+    """
     seg_inf = payload.get("seg_inf")
+    if not isinstance(seg_inf, dict) and isinstance(payload.get("rism"), str):
+        return rooms_from_map_json(decode_map_json(payload["rism"]))
     if not isinstance(seg_inf, dict):
         return None
     rooms = []
