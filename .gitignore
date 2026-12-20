@@ -2,3 +2,4 @@ tools/phase0/.cache/
 tools/phase0/.venv/
 tools/phase0/phase0_report.json
 __pycache__/
+tools/phase5/rooms_report.json
