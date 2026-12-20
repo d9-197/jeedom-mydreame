@@ -1,0 +1,8 @@
+# Dépendances de dreame/protocol.py (Tasshack/dreame-vacuum v2.0.5)
+requests
+paho-mqtt
+pycryptodome
+cryptography>=42
+pyOpenSSL
+certifi
+python-miio
