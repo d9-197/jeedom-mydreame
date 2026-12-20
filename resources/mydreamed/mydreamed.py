@@ -5,7 +5,7 @@ de Tasshack/dreame-vacuum (voir dreame/README.md) et dialogue avec Jeedom :
   - Jeedom -> démon : messages JSON sur le socket (bibliothèque jeedomdaemon),
   - démon -> Jeedom : POST JSON sur core/php/jeeMydreame.php.
 
-Phase 1 : connexion au compte et liste des appareils. Les états des robots
+Phases 1 et 2 : connexion au compte et liste des appareils. Les états des robots
 (MQTT) et les actions arrivent dans les phases suivantes.
 """
 
@@ -47,6 +47,8 @@ class MyDreameDaemon(BaseDaemon):
         action = message.get("action")
         if action == "login":
             await self._login(message.get("email", ""), message.get("password", ""), message.get("region", "eu"))
+        elif action == "list_devices":
+            await self._send_devices()
         else:
             self._logger.warning("Action inconnue : %s", action)
 
@@ -92,9 +94,15 @@ class MyDreameDaemon(BaseDaemon):
             self._login_fingerprint = fingerprint
             self._login_time = loop.time()
 
-            devices = await loop.run_in_executor(None, self._list_devices)
-            self._logger.info("Connecté, %d appareil(s) sur le compte", len(devices))
-            await self.send_to_jeedom({"account": {"status": "connected", "devices": devices}})
+            await self._send_devices()
+
+    async def _send_devices(self) -> None:
+        if self._cloud is None:
+            await self.send_to_jeedom({"account": {"status": "not_connected"}})
+            return
+        devices = await asyncio.get_running_loop().run_in_executor(None, self._list_devices)
+        self._logger.info("Connecté, %d appareil(s) sur le compte", len(devices))
+        await self.send_to_jeedom({"account": {"status": "connected", "devices": devices}})
 
     def _list_devices(self) -> list[dict]:
         data = self._cloud.get_devices() if self._cloud else None

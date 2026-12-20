@@ -28,6 +28,7 @@ $statusLabels = array(
     'auth_failed' => array('danger', __('Identifiants refusés', __FILE__)),
     'missing_credentials' => array('warning', __('Identifiants manquants', __FILE__)),
     'error' => array('danger', __('Erreur, voir le log mydreame_daemon', __FILE__)),
+    'not_connected' => array('warning', __('Démon non connecté au compte', __FILE__)),
 );
 $status = config::byKey('account_status', 'mydreame', 'stopped');
 $label = isset($statusLabels[$status]) ? $statusLabels[$status] : array('default', $status);

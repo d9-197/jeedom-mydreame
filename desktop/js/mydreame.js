@@ -85,3 +85,14 @@ function addCmdToTable(_cmd) {
     }
   })
 }
+
+/* Fenêtre de recherche des robots du compte Dreamehome */
+document.getElementById('bt_mydreameScan')?.addEventListener('click', function () {
+  var url = 'index.php?v=d&plugin=mydreame&modal=scan'
+  var title = '{{Robots du compte Dreamehome}}'
+  if (typeof jeeDialog !== 'undefined') {
+    jeeDialog.dialog({ id: 'md_mydreameScan', title: title, contentUrl: url })
+  } else {
+    $('#md_modal').dialog({ title: title }).load(url).dialog('open')
+  }
+})

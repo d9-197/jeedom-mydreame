@@ -16,10 +16,10 @@ $eqLogics = eqLogic::byType($plugin->getId());
 				<legend><i class="fas fa-cog"></i> {{Gestion}}</legend>
 				<!-- Boutons de gestion du plugin -->
 				<div class="eqLogicThumbnailContainer">
-					<div class="cursor eqLogicAction logoPrimary" data-action="add">
-						<i class="fas fa-plus-circle"></i>
+					<div class="cursor logoPrimary" id="bt_mydreameScan">
+						<i class="fas fa-search"></i>
 						<br>
-						<span>{{Ajouter}}</span>
+						<span>{{Rechercher les robots}}</span>
 					</div>
 					<div class="cursor eqLogicAction logoSecondary" data-action="gotoPluginConf">
 						<i class="fas fa-wrench"></i>
@@ -52,7 +52,7 @@ $eqLogics = eqLogic::byType($plugin->getId());
 		<legend><i class="fas fa-table"></i> {{Mes robots Dreame}}</legend>
 		<?php
 		if (count($eqLogics) == 0) {
-			echo '<br><div class="text-center" style="font-size:1.2em;font-weight:bold;">{{Aucun robot Dreame trouvé. La recherche des robots du compte arrive en phase 2.}}</div>';
+			echo '<br><div class="text-center" style="font-size:1.2em;font-weight:bold;">{{Aucun robot Dreame. Cliquez sur « Rechercher les robots » pour les ajouter depuis votre compte Dreamehome.}}</div>';
 		} else {
 			// Champ de recherche
 			echo '<div class="input-group" style="margin:5px;">';

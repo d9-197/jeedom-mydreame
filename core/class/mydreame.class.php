@@ -152,6 +152,7 @@ class mydreame extends eqLogic {
             config::save('account_status', $status, __CLASS__);
             if (isset($account['devices']) && is_array($account['devices'])) {
                 config::save('account_devices', json_encode($account['devices']), __CLASS__);
+                config::save('account_devices_time', time(), __CLASS__);
             }
             log::add(__CLASS__, 'info', 'Compte Dreamehome : ' . $status
                 . (isset($account['devices']) ? ', ' . count($account['devices']) . ' appareil(s)' : ''));
@@ -161,6 +162,76 @@ class mydreame extends eqLogic {
                 message::removeAll(__CLASS__, 'authFailed');
             }
         }
+    }
+
+    /*     * ************************* Recherche des robots ****************** */
+
+    /**
+     * Appareils du compte, tels que le démon les a envoyés, avec l'équipement
+     * Jeedom correspondant s'il existe déjà.
+     */
+    public static function getAccountDevices() {
+        $devices = json_decode(config::byKey('account_devices', __CLASS__, '[]'), true);
+        if (!is_array($devices)) {
+            return array();
+        }
+        $result = array();
+        foreach ($devices as $device) {
+            if (!isset($device['did']) || $device['did'] === '') {
+                continue;
+            }
+            $device['isVacuum'] = (strpos((string) $device['model'], '.vacuum.') !== false);
+            $eqLogic = eqLogic::byLogicalId((string) $device['did'], __CLASS__);
+            $device['eqLogic_id'] = is_object($eqLogic) ? $eqLogic->getId() : null;
+            $device['eqLogic_name'] = is_object($eqLogic) ? $eqLogic->getHumanName() : null;
+            $result[] = $device;
+        }
+        return $result;
+    }
+
+    /**
+     * Demande au démon la liste à jour et attend sa réponse (8 s au plus).
+     */
+    public static function refreshAccountDevices() {
+        $before = intval(config::byKey('account_devices_time', __CLASS__, 0));
+        if (!self::sendToDaemon(array('action' => 'list_devices'))) {
+            throw new Exception(__('Le démon ne répond pas : démarrez-le depuis la page de configuration du plugin', __FILE__));
+        }
+        for ($i = 0; $i < 16; $i++) {
+            usleep(500000);
+            if (intval(config::byKey('account_devices_time', __CLASS__, 0)) > $before) {
+                break;
+            }
+        }
+        return self::getAccountDevices();
+    }
+
+    /**
+     * Crée l'équipement d'un robot du compte (ou renvoie celui qui existe).
+     */
+    public static function createFromDevice($did) {
+        $did = (string) $did;
+        foreach (self::getAccountDevices() as $device) {
+            if ((string) $device['did'] !== $did) {
+                continue;
+            }
+            $eqLogic = self::byLogicalId($did, __CLASS__);
+            if (is_object($eqLogic)) {
+                return $eqLogic;
+            }
+            $eqLogic = new self();
+            $eqLogic->setEqType_name(__CLASS__);
+            $eqLogic->setLogicalId($did);
+            $name = trim((string) $device['name']) != '' ? $device['name'] : $device['model'];
+            $eqLogic->setName($name);
+            $eqLogic->setConfiguration('model', $device['model']);
+            $eqLogic->setIsEnable(1);
+            $eqLogic->setIsVisible(1);
+            $eqLogic->save();
+            log::add(__CLASS__, 'info', 'Équipement créé : ' . $name . ' (' . $device['model'] . ')');
+            return $eqLogic;
+        }
+        throw new Exception(__('Appareil introuvable sur le compte, relancez la recherche', __FILE__));
     }
 
     public static function redact($text) {

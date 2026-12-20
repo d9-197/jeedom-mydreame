@@ -7,7 +7,7 @@ Pilote les aspirateurs robots Dreame depuis Jeedom via le cloud Dreamehome.
   et sur la couche protocole de [Tasshack/dreame-vacuum](https://github.com/Tasshack/dreame-vacuum) (MIT,
   voir `resources/mydreamed/dreame/README.md`).
 
-État : phase 1 (squelette, démon, connexion au compte). Le script de test de la phase 0 est dans `tools/phase0/`.
+État : phase 2 (démon, connexion au compte, recherche des robots et création des équipements). Le script de test de la phase 0 est dans `tools/phase0/`.
 
 ## Installation de test
 

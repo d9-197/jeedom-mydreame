@@ -29,6 +29,18 @@ try {
   */
     ajax::init();
 
+    if (init('action') == 'getDevices') {
+        ajax::success(mydreame::getAccountDevices());
+    }
+
+    if (init('action') == 'refreshDevices') {
+        ajax::success(mydreame::refreshAccountDevices());
+    }
+
+    if (init('action') == 'createDevice') {
+        $eqLogic = mydreame::createFromDevice(init('did'));
+        ajax::success(array('id' => $eqLogic->getId()));
+    }
 
 
     throw new Exception(__('Aucune méthode correspondante à', __FILE__) . ' : ' . init('action'));
