@@ -64,7 +64,8 @@ La puissance et le débit d’eau utilisés sont les réglages en cours du robot
 ## Carte
 
 Le démon dessine une image à partir de la carte du robot : pièces colorées et
-nommées, murs, base, robot et dernier trajet. Elle est relue au démarrage, sur
+nommées, murs, zones interdites (rouge), zones sans serpillière (violet), murs
+virtuels (trait rouge), base, robot et dernier trajet. Elle est relue au démarrage, sur
 **Relire la carte** et quand le robot signale une nouvelle carte (au plus toutes
 les 5 minutes). Pendant un nettoyage, l'image n'est pas mise à jour en continu.
 

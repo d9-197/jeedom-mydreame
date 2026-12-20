@@ -48,6 +48,12 @@ COLOR_ROBOT_OUTLINE = (60, 60, 60, 255)
 COLOR_CHARGER = (52, 199, 89, 255)
 COLOR_TEXT = (40, 40, 40, 255)
 COLOR_TEXT_BG = (255, 255, 255, 190)
+# Zones interdites, zones sans serpillière et murs virtuels (MapRendererColorScheme)
+COLOR_NO_GO = (177, 0, 0, 50)
+COLOR_NO_GO_OUTLINE = (199, 0, 0, 200)
+COLOR_NO_MOP = (170, 47, 255, 50)
+COLOR_NO_MOP_OUTLINE = (153, 0, 210, 200)
+COLOR_VIRTUAL_WALL = (199, 0, 0, 200)
 
 # Taille visée pour le plus grand côté de l'image (le widget l'affiche réduite
 # de moitié environ) ; l'échelle (pixels par case) en découle.
@@ -339,12 +345,46 @@ def render_png(current: Frame, saved: Frame | None, rooms: list[dict] | None, ro
     canvas.paste(image, (PADDING, PADDING))
     draw = ImageDraw.Draw(canvas, "RGBA")
 
-    def to_img(x: float, y: float) -> tuple[float, float]:
-        # MapImageDimensions.to_img(original=True) de Tasshack, puis recadrage et échelle
-        offset = base.grid / 2
+    def to_img(x: float, y: float, offset: float | None = None) -> tuple[float, float]:
+        # MapImageDimensions.to_img de Tasshack, puis recadrage et échelle. Décalage
+        # d'une demi-case (original=True) pour le trajet, le robot et la base ;
+        # aucun pour les zones et murs virtuels (Area.to_img, Line.to_img).
+        if offset is None:
+            offset = base.grid / 2
         ix = (x - (base.left - offset)) / base.grid
         iy = ((h * base.grid - 1) - (y - (base.top - offset))) / base.grid
         return ((ix - min_x) * SCALE + PADDING, (iy - min_y) * SCALE + PADDING)
+
+    # Zones et murs virtuels : champ « vw » de la trame courante, sinon de la carte
+    # enregistrée (même lecture que parse_areas / parse_lines de Tasshack).
+    virtual = current.payload.get("vw") or (saved.payload.get("vw") if saved is not None else None)
+    if isinstance(virtual, dict):
+        line_width = max(2, round(longest / 300))
+        for key, fill, outline in (("rect", COLOR_NO_GO, COLOR_NO_GO_OUTLINE),
+                                   ("mop", COLOR_NO_MOP, COLOR_NO_MOP_OUTLINE)):
+            for area in virtual.get(key) or []:
+                try:
+                    x0, x1 = sorted((float(area[0]), float(area[2])))
+                    y0, y1 = sorted((float(area[1]), float(area[3])))
+                    angle = float(area[4]) if len(area) > 4 and area[4] else 0.0
+                except (TypeError, ValueError, IndexError):
+                    continue
+                corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+                if angle:  # rectangle tourné autour de son centre (Area.to_img)
+                    theta = -angle * math.pi / 180
+                    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+                    corners = [
+                        ((px - cx) * math.cos(theta) + (py - cy) * math.sin(theta) + cx,
+                         -(px - cx) * math.sin(theta) + (py - cy) * math.cos(theta) + cy)
+                        for px, py in corners
+                    ]
+                draw.polygon([to_img(px, py, 0) for px, py in corners], fill=fill, outline=outline, width=line_width)
+        for wall in virtual.get("line") or []:
+            try:
+                draw.line([to_img(float(wall[0]), float(wall[1]), 0), to_img(float(wall[2]), float(wall[3]), 0)],
+                          fill=COLOR_VIRTUAL_WALL, width=line_width * 2)
+            except (TypeError, ValueError, IndexError):
+                continue
 
     # Trajet
     segment: list[tuple[float, float]] = []
