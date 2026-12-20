@@ -1,0 +1,17 @@
+{
+	"id": "mydreame",
+	"name": "MyDreame",
+	"description": {
+		"fr_FR": "Pilote les aspirateurs robots Dreame via le cloud Dreamehome.",
+		"en_US": "Controls Dreame robot vacuums through the Dreamehome cloud."
+	},
+	"licence": "AGPL",
+	"author": "Duke 9",
+	"require": "4.4",
+	"category": "automation",
+	"hasDependency": true,
+	"hasOwnDeamon": true,
+	"maxDependancyInstallTime": 30,
+	"language": ["fr_FR", "en_US"],
+	"compatibility": ["rpi", "docker", "diy", "v4"]
+}

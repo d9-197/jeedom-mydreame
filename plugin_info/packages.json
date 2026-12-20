@@ -1,0 +1,21 @@
+{
+  "pre-install": {},
+  "apt": {
+    "python3-pip": {},
+    "python3-venv": {}
+  },
+  "pip3": {
+    "jeedomdaemon": {},
+    "requests": {},
+    "paho-mqtt": {},
+    "pycryptodome": {},
+    "cryptography": {"version": "42.0.0"},
+    "pyOpenSSL": {},
+    "certifi": {},
+    "python-miio": {}
+  },
+  "npm": {},
+  "yarn": {},
+  "plugin": {},
+  "post-install": {}
+}
