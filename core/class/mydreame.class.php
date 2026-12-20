@@ -244,6 +244,17 @@ class mydreame extends eqLogic {
             if (isset($def['maxValue'])) {
                 $cmd->setConfiguration('maxValue', $def['maxValue']);
             }
+            foreach (array('siid', 'piid', 'aiid', 'listValue') as $key) {
+                if (isset($def[$key])) {
+                    $cmd->setConfiguration($key, $def[$key]);
+                }
+            }
+            if (isset($def['value'])) {
+                $info = $this->getCmd('info', $def['value']);
+                if (is_object($info)) {
+                    $cmd->setValue($info->getId());
+                }
+            }
             $cmd->setOrder($order++);
             $cmd->save();
         }
@@ -366,10 +377,25 @@ class mydreameCmd extends cmd {
         $eqLogic = $this->getEqLogic();
         switch ($this->getLogicalId()) {
             case 'refresh':
-                if (!mydreame::sendToDaemon(array('action' => 'refresh', 'did' => $eqLogic->getLogicalId()))) {
-                    throw new Exception(__('Le démon ne répond pas', __FILE__));
-                }
+                $params = array('action' => 'refresh');
                 break;
+            default:
+                $siid = $this->getConfiguration('siid');
+                if ($siid === '') {
+                    return;
+                }
+                if ($this->getConfiguration('aiid') !== '') {
+                    $params = array('action' => 'action', 'siid' => intval($siid), 'aiid' => intval($this->getConfiguration('aiid')));
+                } elseif ($this->getSubType() == 'select' && isset($_options['select']) && $_options['select'] !== '') {
+                    $params = array('action' => 'set_property', 'siid' => intval($siid), 'piid' => intval($this->getConfiguration('piid')), 'value' => intval($_options['select']));
+                } else {
+                    return;
+                }
+        }
+        $params['did'] = $eqLogic->getLogicalId();
+        log::add('mydreame', 'debug', 'Commande ' . $this->getLogicalId() . ' : ' . json_encode(array_diff_key($params, array('did' => 1))));
+        if (!mydreame::sendToDaemon($params)) {
+            throw new Exception(__('Le démon ne répond pas', __FILE__));
         }
     }
 }

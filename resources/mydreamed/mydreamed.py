@@ -97,6 +97,14 @@ class MyDreameDaemon(BaseDaemon):
             await self._login(message.get("email", ""), message.get("password", ""), message.get("region", "eu"))
         elif action == "list_devices":
             await self._send_devices()
+        elif action in ("action", "set_property"):
+            robot = self._robots.get(str(message.get("did", "")))
+            if robot is None:
+                self._logger.warning("Commande pour un robot non suivi : %s", mask(message.get("did")))
+            elif action == "action":
+                await self._call_action(robot, int(message["siid"]), int(message["aiid"]), message.get("in") or [])
+            else:
+                await self._set_property(robot, int(message["siid"]), int(message["piid"]), message.get("value"))
         elif action == "refresh":
             robot = self._robots.get(str(message.get("did", "")))
             if robot is not None:
@@ -243,6 +251,35 @@ class MyDreameDaemon(BaseDaemon):
         for item in result:
             if isinstance(item, dict) and item.get("code", 0) == 0 and "value" in item:
                 await self._publish(robot, item.get("siid"), item.get("piid"), item["value"])
+
+    async def _call_action(self, robot: Robot, siid: int, aiid: int, args: list) -> None:
+        params = {"did": robot.did, "siid": siid, "aiid": aiid, "in": args}
+        result = await self._send(robot, "action", params)
+        self._logger.info("Action %s.%s sur %s : %s", siid, aiid, mask(robot.did), self._result_text(result))
+
+    async def _set_property(self, robot: Robot, siid: int, piid: int, value) -> None:
+        params = [{"did": robot.did, "siid": siid, "piid": piid, "value": value}]
+        result = await self._send(robot, "set_properties", params)
+        self._logger.info("Réglage %s.%s = %s sur %s : %s", siid, piid, value, mask(robot.did), self._result_text(result))
+
+    async def _send(self, robot: Robot, method: str, params):
+        loop = asyncio.get_running_loop()
+        try:
+            return await loop.run_in_executor(None, lambda: robot.cloud.send(method, params))
+        except Exception as ex:  # noqa: BLE001
+            self._logger.warning("Envoi %s impossible : %s", method, ex)
+            return None
+
+    @staticmethod
+    def _result_text(result) -> str:
+        # Pas de réponse ne veut pas dire échec : le cloud renvoie parfois 80001
+        # (robot injoignable) alors que l'ordre est exécuté. L'état réel arrive par MQTT.
+        if result is None:
+            return "pas d'accusé de réception, l'état sera confirmé par MQTT"
+        if isinstance(result, list):
+            result = result[0] if result else {}
+        code = result.get("code") if isinstance(result, dict) else None
+        return "OK" if code == 0 else f"code {code}"
 
     async def _on_mqtt(self, robot: Robot, data) -> None:
         if not isinstance(data, dict) or data.get("method") != "properties_changed":
