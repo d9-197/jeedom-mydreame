@@ -31,11 +31,14 @@ COLOR_OUTSIDE = (0, 0, 0, 0)
 COLOR_WALL = (159, 159, 159, 255)
 COLOR_FLOOR = (221, 221, 221, 255)
 COLOR_NEW_SEGMENT = (153, 191, 255, 255)
+# Les deux premières viennent de Tasshack ; ses deux bleus étant proches, les
+# autres sont choisies pour bien se distinguer entre pièces voisines.
 COLOR_SEGMENTS = (
-    (171, 199, 248, 255),
-    (249, 224, 125, 255),
-    (184, 227, 255, 255),
-    (184, 217, 141, 255),
+    (171, 199, 248, 255),  # bleu
+    (249, 224, 125, 255),  # jaune
+    (184, 217, 141, 255),  # vert
+    (244, 177, 160, 255),  # saumon
+    (205, 180, 235, 255),  # mauve
 )
 COLOR_PATH = (255, 255, 255, 255)
 COLOR_ROBOT = (255, 255, 255, 255)
@@ -44,7 +47,9 @@ COLOR_CHARGER = (52, 199, 89, 255)
 COLOR_TEXT = (40, 40, 40, 255)
 COLOR_TEXT_BG = (255, 255, 255, 190)
 
-SCALE = 4  # pixels d'image par case de la carte
+# Taille visée pour le plus grand côté de l'image (le widget l'affiche réduite
+# de moitié environ) ; l'échelle (pixels par case) en découle.
+TARGET_SIZE = 1000
 PADDING = 12
 NO_POSITION = 32767
 FONT_PATHS = (
@@ -149,9 +154,35 @@ def pixel_types(frame: Frame, version: int) -> bytes:
     return frame.pixels.translate(_lut(version, frame_map, status))
 
 
-def _segment_colors(segment_ids: set[int], seg_inf: dict | None) -> dict[int, int]:
-    """Indice de couleur par pièce : deux pièces voisines (nei_id) n'ont pas la même couleur si possible."""
+def _adjacent_segments(types: bytes, w: int, h: int, reach: int = 3) -> set[tuple[int, int]]:
+    """Paires de pièces séparées par moins de reach cases (mur compris), à droite ou au-dessus."""
+    pairs = set()
+    for index, value in enumerate(types):
+        if not 0 < value < 64:
+            continue
+        x, y = index % w, index // w
+        for step in range(1, reach + 1):
+            if x + step < w:
+                other = types[index + step]
+                if 0 < other < 64 and other != value:
+                    pairs.add((value, other))
+            if y + step < h:
+                other = types[index + step * w]
+                if 0 < other < 64 and other != value:
+                    pairs.add((value, other))
+    return pairs
+
+
+def _segment_colors(segment_ids: set[int], seg_inf: dict | None, pairs=()) -> dict[int, int]:
+    """Indice de couleur par pièce : deux pièces voisines n'ont pas la même couleur si possible.
+
+    Voisinage : nei_id de seg_inf, complété par les pièces proches sur l'image.
+    """
     neighbours: dict[int, set[int]] = {i: set() for i in segment_ids}
+    for a, b in pairs:
+        if a in neighbours and b in neighbours:
+            neighbours[a].add(b)
+            neighbours[b].add(a)
     for key, info in (seg_inf or {}).items():
         try:
             seg_id = int(key)
@@ -257,9 +288,12 @@ def render_png(current: Frame, saved: Frame | None, rooms: list[dict] | None, ro
 
     seg_inf = base.payload.get("seg_inf") if isinstance(base.payload.get("seg_inf"), dict) else None
     image = Image.frombytes("P", (w, h), types)
-    image.putpalette(_palette(_segment_colors(segment_ids, seg_inf)), rawmode="RGBA")
+    colors = _segment_colors(segment_ids, seg_inf, _adjacent_segments(types, w, h))
+    image.putpalette(_palette(colors), rawmode="RGBA")
     image = image.transpose(Image.Transpose.FLIP_TOP_BOTTOM).convert("RGBA")
     image = image.crop((min_x, min_y, max_x + 1, max_y + 1))
+    SCALE = max(2, min(10, round(TARGET_SIZE / max(image.width, image.height))))
+    longest = max(image.width, image.height) * SCALE
     image = image.resize((image.width * SCALE, image.height * SCALE), Image.Resampling.NEAREST)
     canvas = Image.new("RGBA", (image.width + 2 * PADDING, image.height + 2 * PADDING), COLOR_OUTSIDE)
     canvas.paste(image, (PADDING, PADDING))
@@ -284,22 +318,22 @@ def render_png(current: Frame, saved: Frame | None, rooms: list[dict] | None, ro
         strokes.append(segment)
     for stroke in strokes:
         if len(stroke) > 1:
-            draw.line(stroke, fill=COLOR_PATH, width=max(1, SCALE // 2), joint="curve")
+            draw.line(stroke, fill=COLOR_PATH, width=max(2, round(longest / 300)), joint="curve")
 
-    # Base
+    # Base : plus grande que le robot pour rester visible quand il est dessus
     if current.charger is not None:
         cx, cy = to_img(current.charger[0], current.charger[1])
-        r = SCALE * 2
+        r = max(8, longest / 45)
         draw.rounded_rectangle([cx - r, cy - r, cx + r, cy + r], radius=r // 2, fill=COLOR_CHARGER,
-                               outline=(255, 255, 255, 255), width=2)
+                               outline=(255, 255, 255, 255), width=max(2, round(longest / 400)))
 
     # Robot (cercle et trait vers l'avant ; angle en degrés, y inversé à l'écran)
     if current.robot is not None:
         rx, ry = to_img(current.robot[0], current.robot[1])
-        r = SCALE * 2.5
-        draw.ellipse([rx - r, ry - r, rx + r, ry + r], fill=COLOR_ROBOT, outline=COLOR_ROBOT_OUTLINE, width=2)
+        r = max(6, longest / 80)
+        draw.ellipse([rx - r, ry - r, rx + r, ry + r], fill=COLOR_ROBOT, outline=COLOR_ROBOT_OUTLINE, width=max(2, round(longest / 400)))
         angle = math.radians(current.robot[2])
-        draw.line([rx, ry, rx + math.cos(angle) * r, ry - math.sin(angle) * r], fill=COLOR_ROBOT_OUTLINE, width=2)
+        draw.line([rx, ry, rx + math.cos(angle) * r, ry - math.sin(angle) * r], fill=COLOR_ROBOT_OUTLINE, width=max(2, round(longest / 300)))
 
     # Rotation choisie dans l'application (« mra »), comme render_map de Tasshack
     rotation = current.payload.get("mra", base.payload.get("mra", 0))
@@ -322,7 +356,7 @@ def render_png(current: Frame, saved: Frame | None, rooms: list[dict] | None, ro
     # Noms des pièces, après la rotation pour rester lisibles
     if rooms:
         draw = ImageDraw.Draw(canvas, "RGBA")
-        font = _font(max(11, SCALE * 3))
+        font = _font(max(14, round(longest / 38)))
         for room in rooms:
             s = sums.get(int(room.get("id", -1)))
             if not s or not s[2]:
