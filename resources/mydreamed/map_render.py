@@ -12,6 +12,7 @@ une image d'un octet par case (ligne 0 = bas de la carte) et un JSON.
 
 from __future__ import annotations
 
+import base64
 import io
 import math
 from collections import deque
@@ -284,8 +285,17 @@ def _overlaps(box, boxes) -> bool:
     return any(box[0] < b[2] and b[0] < box[2] and box[1] < b[3] and b[1] < box[3] for b in boxes)
 
 
-def render_png(current: Frame, saved: Frame | None, rooms: list[dict] | None, room_label) -> bytes | None:
-    """PNG de la carte, ou None si elle est vide.
+# Octet de type de case -> numéro de pièce (0 hors pièce), pour la grille des zones.
+_ROOM_ONLY = bytes(v if 0 < v < 64 else 0 for v in range(256))
+
+
+def render_png(current: Frame, saved: Frame | None, rooms: list[dict] | None, room_label):
+    """(PNG de la carte, zones des pièces), ou (None, None) si elle est vide.
+
+    Les zones servent au widget pour savoir quelle pièce est sous le clic :
+    {"width", "height", "scale", "padding", "cells"} où cells (base64) donne le
+    numéro de pièce de chaque case, ligne par ligne, dans le sens de l'image ;
+    la case (cx, cy) couvre les pixels padding + c * scale à padding + (c + 1) * scale.
 
     current : trame courante (robot, base, trajet). saved : carte enregistrée
     (champ « rism »), qui porte les pièces ; à défaut l'image de current est utilisée.
@@ -294,10 +304,10 @@ def render_png(current: Frame, saved: Frame | None, rooms: list[dict] | None, ro
     version = map_version(current.payload)
     base = saved if saved is not None and saved.width * saved.height > 0 else current
     if base.width * base.height == 0:
-        return None
+        return None, None
     types = pixel_types(base, version)
     if not any(types):
-        return None
+        return None, None
     w, h = base.width, base.height
 
     # Bornes et centre de chaque pièce (ligne 0 des données = bas de la carte)
@@ -467,6 +477,18 @@ def render_png(current: Frame, saved: Frame | None, rooms: list[dict] | None, ro
             draw.rounded_rectangle(box, radius=3, fill=COLOR_TEXT_BG)
             draw.text((px, py), text, font=font, fill=COLOR_TEXT, anchor="mm")
 
+    zone = Image.frombytes("L", (w, h), types.translate(_ROOM_ONLY))
+    zone = zone.transpose(Image.Transpose.FLIP_TOP_BOTTOM).crop((min_x, min_y, max_x + 1, max_y + 1))
+    if transpose is not None:
+        zone = zone.transpose(transpose)
+    zones = {
+        "width": zone.width,
+        "height": zone.height,
+        "scale": SCALE,
+        "padding": PADDING,
+        "cells": base64.b64encode(zone.tobytes()).decode(),
+    }
+
     out = io.BytesIO()
     canvas.save(out, format="PNG")
-    return out.getvalue()
+    return out.getvalue(), zones

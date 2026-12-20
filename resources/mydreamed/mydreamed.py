@@ -363,7 +363,7 @@ class MyDreameDaemon(BaseDaemon):
         """Demande une carte complète : liste des pièces et image."""
         robot.rooms_time = robot.map_time = time.monotonic()
         try:
-            rooms, png = await asyncio.get_running_loop().run_in_executor(None, self._read_map, robot)
+            rooms, rendered = await asyncio.get_running_loop().run_in_executor(None, self._read_map, robot)
         except MapDecodeError as ex:
             self._logger.warning("Carte de %s illisible : %s", mask(robot.did), ex)
             return
@@ -376,9 +376,9 @@ class MyDreameDaemon(BaseDaemon):
             robot.rooms = rooms
             self._logger.info("%d pièce(s) pour %s", len(rooms), mask(robot.did))
             await self.add_change(f"devices::{robot.did}::rooms", rooms)
-        await self._store_map(robot, png)
+        await self._store_map(robot, rendered)
 
-    def _read_map(self, robot: Robot) -> tuple[list[dict] | None, bytes | None]:
+    def _read_map(self, robot: Robot) -> tuple[list[dict] | None, tuple[bytes, dict] | None]:
         """Demande une carte complète au robot, en extrait les pièces et l'image (appel bloquant)."""
         request = json.dumps({"req_type": 1, "frame_type": "I", "force_type": 1}, separators=(",", ":"))
         result = robot.cloud.send(
@@ -417,18 +417,19 @@ class MyDreameDaemon(BaseDaemon):
                 self._logger.warning("Carte enregistrée de %s illisible : %s", mask(robot.did), ex)
         return rooms, self._render(robot, current)
 
-    def _render(self, robot: Robot, current: Frame) -> bytes | None:
+    def _render(self, robot: Robot, current: Frame) -> tuple[bytes, dict] | None:
         try:
-            return render_png(current, robot.saved_frame, robot.rooms, room_label)
+            png, zones = render_png(current, robot.saved_frame, robot.rooms, room_label)
         except Exception as ex:  # noqa: BLE001
             self._logger.warning("Image de la carte de %s impossible : %s", mask(robot.did), ex)
             return None
+        return (png, zones) if png is not None else None
 
     async def _live_map(self, robot: Robot, raw: str) -> None:
         robot.live_map_time = time.monotonic()
         loop = asyncio.get_running_loop()
 
-        def build() -> bytes | None:
+        def build() -> tuple[bytes, dict] | None:
             binary, payload = decode_frame(raw, model_iv(robot.model))
             frame = Frame(binary, payload)
             # Les trames P ne contiennent que les changements : on ne sait pas les fusionner.
@@ -439,26 +440,29 @@ class MyDreameDaemon(BaseDaemon):
             return self._render(robot, frame)
 
         try:
-            png = await loop.run_in_executor(None, build)
+            rendered = await loop.run_in_executor(None, build)
         except Exception as ex:  # noqa: BLE001
             self._logger.debug("Trame de carte MQTT ignorée : %s", ex)
             return
-        if png is not None:
-            await self._store_map(robot, png)
+        if rendered is not None:
+            await self._store_map(robot, rendered)
 
-    async def _store_map(self, robot: Robot, png: bytes | None) -> None:
-        if png is None:
+    async def _store_map(self, robot: Robot, rendered: tuple[bytes, dict] | None) -> None:
+        """Écrit map_<did>.png et map_<did>.json (zones des pièces pour le widget)."""
+        if rendered is None:
             return
+        png, zones = rendered
         if not self._map_dir:
             self._logger.warning("Dossier des cartes inconnu : image non enregistrée")
             return
-        path = os.path.join(self._map_dir, f"map_{robot.did}.png")
+        base = os.path.join(self._map_dir, f"map_{robot.did}")
         try:
             os.makedirs(self._map_dir, exist_ok=True)
-            tmp = path + ".tmp"
-            with open(tmp, "wb") as handle:
-                handle.write(png)
-            os.replace(tmp, path)
+            for path, data in ((base + ".json", json.dumps(zones).encode()), (base + ".png", png)):
+                tmp = path + ".tmp"
+                with open(tmp, "wb") as handle:
+                    handle.write(data)
+                os.replace(tmp, path)
         except OSError as ex:
             self._logger.warning("Écriture de la carte impossible : %s", ex)
             return

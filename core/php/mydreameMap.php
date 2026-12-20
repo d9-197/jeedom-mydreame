@@ -19,7 +19,9 @@
  * Image PNG de la carte d'un robot, pour le widget de la commande « Carte ».
  * Réservé aux utilisateurs connectés : l'image (plan du logement) est écrite par
  * le démon dans le dossier temporaire du plugin, hors de la racine web.
- * Appel : plugins/mydreame/core/php/mydreameMap.php?id=<id de l'équipement>
+ * Appel : plugins/mydreame/core/php/mydreameMap.php?id=<id de l'équipement>[&format=json]
+ * format=json : zones des pièces (écrites par le démon), noms des pièces et id de
+ * la commande « Nettoyer des pièces », pour la sélection au clic dans le widget.
  */
 require_once dirname(__FILE__) . '/../../../../core/php/core.inc.php';
 include_file('core', 'authentification', 'php');
@@ -31,6 +33,26 @@ if (!isConnect()) {
 $eqLogic = eqLogic::byId(intval(init('id')));
 if (!is_object($eqLogic) || $eqLogic->getEqType_name() != 'mydreame') {
     http_response_code(404);
+    die();
+}
+if (init('format') == 'json') {
+    // Zones des pièces pour la sélection au clic, avec les noms et la commande à appeler
+    $file = $eqLogic->getMapFile('json');
+    $zones = $file === null ? null : json_decode(file_get_contents($file), true);
+    if (!is_array($zones)) {
+        http_response_code(404);
+        die();
+    }
+    $names = array();
+    foreach ($eqLogic->getConfiguration('rooms', array()) as $room) {
+        $names[(string) $room['id']] = $room['name'];
+    }
+    $cmd = $eqLogic->getCmd('action', 'clean_rooms');
+    $zones['rooms'] = (object) $names;
+    $zones['clean_rooms_id'] = is_object($cmd) ? $cmd->getId() : null;
+    header('Content-Type: application/json');
+    header('Cache-Control: private, no-cache');
+    echo json_encode($zones);
     die();
 }
 $file = $eqLogic->getMapFile();

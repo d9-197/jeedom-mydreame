@@ -191,14 +191,14 @@ class mydreame extends eqLogic {
     }
 
     /**
-     * Chemin de l'image de la carte de cet équipement (écrite par le démon), ou null.
+     * Chemin de l'image de la carte (png) ou des zones des pièces (json) écrites par le démon, ou null.
      */
-    public function getMapFile() {
+    public function getMapFile($extension = 'png') {
         $did = (string) $this->getLogicalId();
-        if (!preg_match('/^[A-Za-z0-9._-]+$/', $did)) {
+        if (!preg_match('/^[A-Za-z0-9._-]+$/', $did) || !in_array($extension, array('png', 'json'))) {
             return null;
         }
-        $file = self::getMapDir() . '/map_' . $did . '.png';
+        $file = self::getMapDir() . '/map_' . $did . '.' . $extension;
         return file_exists($file) ? $file : null;
     }
 

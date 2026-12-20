@@ -34,6 +34,16 @@ $status = config::byKey('account_status', 'mydreame', 'stopped');
 $label = isset($statusLabels[$status]) ? $statusLabels[$status] : array('default', $status);
 $devices = mydreame::getStoredDevices();
 ?>
+<?php
+// Jeedom n'affiche ses boutons Documentation et Changelog que pour un plugin installé
+// depuis une source (Market, GitHub...) ; installé à la main (git clone), il n'y en a
+// pas : les liens sont donc aussi donnés ici.
+$pluginInfo = json_decode(file_get_contents(__DIR__ . '/info.json'), true);
+?>
+<div style="margin-bottom:10px;">
+    <a class="btn btn-primary btn-sm" target="_blank" rel="noopener" href="<?php echo htmlspecialchars($pluginInfo['documentation']); ?>"><i class="fas fa-book"></i> {{Documentation}}</a>
+    <a class="btn btn-info btn-sm" target="_blank" rel="noopener" href="<?php echo htmlspecialchars($pluginInfo['changelog']); ?>"><i class="fas fa-file-code"></i> {{Changelog}}</a>
+</div>
 <form class="form-horizontal">
     <fieldset>
         <legend><i class="fas fa-user"></i> {{Compte Dreamehome}}</legend>

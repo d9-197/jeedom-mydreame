@@ -3,25 +3,132 @@
     <div class="cmdName">#name_display#</div>
   </div>
   <div class="content">
-    <img class="mydreameMap" alt="" style="display:none;width:100%;max-width:480px;height:auto;">
+    <div class="mydreameMapBox" style="position:relative;display:none;max-width:480px;margin:auto;">
+      <img class="mydreameMap" alt="" style="display:block;width:100%;height:auto;cursor:pointer;">
+      <canvas class="mydreameSel" style="position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;"></canvas>
+    </div>
     <span class="mydreameNoMap">{{Pas encore de carte}}</span>
+    <div class="mydreameSelBar" style="display:none;margin-top:4px;">
+      <span class="mydreameSelNames"></span><br>
+      <a class="btn btn-xs btn-success mydreameClean"><i class="fas fa-play"></i> {{Nettoyer la sélection}}</a>
+      <a class="btn btn-xs btn-default mydreameClear"><i class="fas fa-times"></i> {{Effacer}}</a>
+    </div>
   </div>
   <script>
-    jeedom.cmd.addUpdateFunction('#id#', function(_options) {
+    (function() {
+      // Sélection des pièces au clic : les zones (numéro de pièce par case de la
+      // carte) viennent de mydreameMap.php?format=json, écrites avec l'image par le démon.
       let cmd = document.querySelector('.cmd[data-cmd_uid="#uid#"]')
       if (!cmd) return
+      let base = 'plugins/mydreame/core/php/mydreameMap.php?id=#eqLogic_id#'
+      let box = cmd.querySelector('.mydreameMapBox')
       let img = cmd.querySelector('.mydreameMap')
+      let canvas = cmd.querySelector('.mydreameSel')
       let empty = cmd.querySelector('.mydreameNoMap')
-      if (!_options.value || _options.value == '0') {
-        img.style.display = 'none'
-        empty.style.display = ''
-        return
+      let bar = cmd.querySelector('.mydreameSelBar')
+      let zones = null
+      let cells = null
+      let selected = []
+
+      function notify(message, level) {
+        if (typeof jeedomUtils !== 'undefined' && jeedomUtils.showAlert) {
+          jeedomUtils.showAlert({ message: message, level: level })
+        } else {
+          alert(message)
+        }
       }
-      // La valeur est l'heure de la dernière image : elle change l'URL et évite le cache.
-      img.onload = function() { img.style.display = ''; empty.style.display = 'none' }
-      img.onerror = function() { img.style.display = 'none'; empty.style.display = '' }
-      img.src = 'plugins/mydreame/core/php/mydreameMap.php?id=#eqLogic_id#&t=' + encodeURIComponent(_options.value)
-    })
+
+      function roomName(id) {
+        return (zones && zones.rooms && zones.rooms[id]) ? zones.rooms[id] : '{{Pièce}} ' + id
+      }
+
+      function draw() {
+        canvas.width = img.naturalWidth
+        canvas.height = img.naturalHeight
+        let ctx = canvas.getContext('2d')
+        ctx.clearRect(0, 0, canvas.width, canvas.height)
+        if (zones && cells && selected.length) {
+          ctx.fillStyle = 'rgba(34, 109, 242, 0.45)'
+          let s = zones.scale, p = zones.padding
+          for (let y = 0; y < zones.height; y++) {
+            for (let x = 0; x < zones.width; x++) {
+              if (selected.indexOf(cells[y * zones.width + x]) >= 0) ctx.fillRect(p + x * s, p + y * s, s, s)
+            }
+          }
+        }
+        bar.style.display = selected.length ? '' : 'none'
+        cmd.querySelector('.mydreameSelNames').textContent = selected.map(roomName).join(', ')
+      }
+
+      function loadZones(stamp) {
+        fetch(base + '&format=json&t=' + encodeURIComponent(stamp), { credentials: 'same-origin' })
+          .then(function(r) { return r.ok ? r.json() : null })
+          .then(function(data) {
+            zones = data
+            cells = null
+            if (data && data.cells) {
+              let raw = atob(data.cells)
+              cells = new Uint8Array(raw.length)
+              for (let i = 0; i < raw.length; i++) cells[i] = raw.charCodeAt(i)
+            }
+            // Pièces disparues de la nouvelle carte : retirées de la sélection
+            selected = selected.filter(function(id) { return cells && cells.indexOf(id) >= 0 })
+            draw()
+          })
+          .catch(function() { zones = null; cells = null; draw() })
+      }
+
+      img.addEventListener('click', function(event) {
+        if (!zones || !cells || !img.clientWidth) return
+        let ratio = img.naturalWidth / img.clientWidth
+        let x = Math.floor((event.offsetX * ratio - zones.padding) / zones.scale)
+        let y = Math.floor((event.offsetY * ratio - zones.padding) / zones.scale)
+        if (x < 0 || y < 0 || x >= zones.width || y >= zones.height) return
+        let id = cells[y * zones.width + x]
+        if (!id) return
+        let index = selected.indexOf(id)
+        if (index >= 0) selected.splice(index, 1)
+        else selected.push(id)
+        draw()
+      })
+
+      cmd.querySelector('.mydreameClear').addEventListener('click', function() {
+        selected = []
+        draw()
+      })
+
+      cmd.querySelector('.mydreameClean').addEventListener('click', function() {
+        if (!selected.length) return
+        if (!zones || !zones.clean_rooms_id) {
+          notify('{{Commande « Nettoyer des pièces » introuvable}}', 'danger')
+          return
+        }
+        jeedom.cmd.execute({
+          id: zones.clean_rooms_id,
+          value: { message: selected.join(',') },
+          error: function(error) { notify(error.message, 'danger') },
+          success: function() {
+            notify('{{Nettoyage lancé}} : ' + selected.map(roomName).join(', '), 'success')
+            selected = []
+            draw()
+          }
+        })
+      })
+
+      img.onload = function() { box.style.display = ''; empty.style.display = 'none'; draw() }
+      img.onerror = function() { box.style.display = 'none'; empty.style.display = '' }
+
+      jeedom.cmd.addUpdateFunction('#id#', function(_options) {
+        if (!_options.value || _options.value == '0') {
+          box.style.display = 'none'
+          empty.style.display = ''
+          return
+        }
+        // La valeur est l'heure de la dernière image : elle change l'URL et évite le cache.
+        img.src = base + '&t=' + encodeURIComponent(_options.value)
+        loadZones(_options.value)
+      })
+    })()
     jeedom.cmd.refreshValue([{ cmd_id: '#id#', value: '#value#', display_value: '#state#', valueDate: '#valueDate#', collectDate: '#collectDate#', alertLevel: '#alertLevel#', unit: '#unite#' }])
   </script>
 </div>

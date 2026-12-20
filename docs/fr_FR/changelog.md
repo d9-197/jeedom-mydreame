@@ -1,5 +1,10 @@
 # Journal des modifications
 
+## 20/12/2026 (2)
+
+- Sélection des pièces à nettoyer en cliquant sur la carte.
+- Liens Documentation et Changelog dans la page de configuration du plugin.
+
 ## 20/12/2026
 
 - Connexion au cloud Dreamehome, démon Python (jeedomdaemon).

@@ -18,7 +18,8 @@ Les comptes Mi Home (Xiaomi), Mova et Trouver ne sont pas gérés.
 
 ## Configuration
 
-Dans la page de configuration du plugin :
+Dans la page de configuration du plugin (qui donne aussi les liens vers cette
+documentation et le journal des modifications) :
 
 - **E-mail** et **Mot de passe** du compte Dreamehome ;
 - **Région** du compte (`eu` pour l'Europe) ;
@@ -66,6 +67,13 @@ Le démon dessine une image à partir de la carte du robot : pièces colorées e
 nommées, murs, base, robot et dernier trajet. Elle est relue au démarrage, sur
 **Relire la carte** et quand le robot signale une nouvelle carte (au plus toutes
 les 5 minutes). Pendant un nettoyage, l'image n'est pas mise à jour en continu.
+
+### Nettoyer des pièces depuis la carte
+
+Cliquez sur les pièces de la carte pour les sélectionner (un second clic retire
+la pièce) : elles passent en bleu et leurs noms s'affichent sous la carte.
+**Nettoyer la sélection** lance le nettoyage de ces pièces, dans l'ordre des clics,
+avec la puissance et le débit d’eau en cours ; **Effacer** vide la sélection.
 
 L'image est enregistrée dans le dossier temporaire du plugin, hors du site web, et
 n'est servie qu'aux utilisateurs connectés à Jeedom.
