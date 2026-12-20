@@ -167,14 +167,24 @@ class mydreame extends eqLogic {
     /*     * ************************* Recherche des robots ****************** */
 
     /**
+     * Liste brute des appareils enregistrée par handleDaemonMessage.
+     * config::byKey() décode déjà le JSON enregistré : on accepte donc un tableau
+     * ou une chaîne.
+     */
+    public static function getStoredDevices() {
+        $devices = config::byKey('account_devices', __CLASS__, array());
+        if (is_string($devices)) {
+            $devices = json_decode($devices, true);
+        }
+        return is_array($devices) ? $devices : array();
+    }
+
+    /**
      * Appareils du compte, tels que le démon les a envoyés, avec l'équipement
      * Jeedom correspondant s'il existe déjà.
      */
     public static function getAccountDevices() {
-        $devices = json_decode(config::byKey('account_devices', __CLASS__, '[]'), true);
-        if (!is_array($devices)) {
-            return array();
-        }
+        $devices = self::getStoredDevices();
         $result = array();
         foreach ($devices as $device) {
             if (!isset($device['did']) || $device['did'] === '') {

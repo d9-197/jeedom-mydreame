@@ -32,10 +32,7 @@ $statusLabels = array(
 );
 $status = config::byKey('account_status', 'mydreame', 'stopped');
 $label = isset($statusLabels[$status]) ? $statusLabels[$status] : array('default', $status);
-$devices = json_decode(config::byKey('account_devices', 'mydreame', '[]'), true);
-if (!is_array($devices)) {
-    $devices = array();
-}
+$devices = mydreame::getStoredDevices();
 ?>
 <form class="form-horizontal">
     <fieldset>
