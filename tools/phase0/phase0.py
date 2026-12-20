@@ -58,6 +58,11 @@ def mask(value, keep: int = 4) -> str:
     return s[:keep] + "*" * (len(s) - keep)
 
 
+def redact(text: str, did: str) -> str:
+    """Masque le did complet dans un texte affiché ou enregistré."""
+    return text.replace(did, mask(did)) if did else text
+
+
 def fetch_tasshack() -> Path:
     """Télécharge le dossier dreame/ de Tasshack à la version figée, une seule fois."""
     target = CACHE_DIR / "dreame"
@@ -199,7 +204,7 @@ def main() -> int:
 
     def on_message(data) -> None:
         mqtt_messages.append(data)
-        print(f"           MQTT : {json.dumps(data, ensure_ascii=False)[:300]}")
+        print(f"           MQTT : {redact(json.dumps(data, ensure_ascii=False), did)[:300]}")
 
     def on_connected() -> None:
         mqtt_connected.set()
@@ -235,7 +240,7 @@ def main() -> int:
             extra["action_exception"] = repr(ex)
         # Tasshack signale que le cloud peut ne rien renvoyer (code 80001) alors que
         # l'action s'exécute : on regarde aussi si un événement MQTT arrive ensuite.
-        report.add("5. Retour à la base", res is not None, json.dumps(res, ensure_ascii=False)[:200])
+        report.add("5. Retour à la base", res is not None, redact(json.dumps(res, ensure_ascii=False), did)[:200])
     else:
         report.add("5. Retour à la base", None, "relancer avec --dock pour tester une action")
 
