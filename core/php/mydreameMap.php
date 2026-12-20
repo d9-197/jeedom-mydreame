@@ -47,9 +47,12 @@ if (init('format') == 'json') {
     foreach ($eqLogic->getConfiguration('rooms', array()) as $room) {
         $names[(string) $room['id']] = $room['name'];
     }
-    $cmd = $eqLogic->getCmd('action', 'clean_rooms');
     $zones['rooms'] = (object) $names;
-    $zones['clean_rooms_id'] = is_object($cmd) ? $cmd->getId() : null;
+    // Commandes appelées par le widget (sélection de pièces, zones, point, édition)
+    foreach (array('clean_rooms', 'clean_zones', 'go_to', 'map_edit') as $logicalId) {
+        $cmd = $eqLogic->getCmd('action', $logicalId);
+        $zones[$logicalId . '_id'] = is_object($cmd) ? $cmd->getId() : null;
+    }
     header('Content-Type: application/json');
     header('Cache-Control: private, no-cache');
     echo json_encode($zones);

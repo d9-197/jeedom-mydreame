@@ -17,9 +17,11 @@ envoie alors devices::<did>::map_time.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from enum import IntEnum
@@ -58,8 +60,15 @@ ROOM_TYPES = {
     10: "Dressing", 11: "Salle de réunion", 12: "Bureau", 13: "Salle de sport",
     14: "Salle de jeux", 15: "Chambre",
 }
-# Statut « nettoyage de pièces » et propriété « paramètres de nettoyage » (types.py)
+# Statuts « nettoyage de pièces » et « nettoyage de zone » (DreameVacuumStatus, types.py)
 SEGMENT_CLEANING_STATUS = 18
+ZONE_CLEANING_STATUS = 19
+# États où le robot se déplace (DreameVacuumState) : carte relue pendant ce temps.
+MOVING_STATES = {1, 5, 7, 10, 12, 15, 17, 18, 25, 27}
+# Délai entre deux cartes complètes pendant un déplacement.
+LIVE_MAP_S = 45
+# Côté du carré nettoyé pour « aller à un point » (2 cases de 50 mm, comme Tasshack go_to).
+GO_TO_SIZE = 100
 
 # (siid, piid) -> (clé envoyée à Jeedom, enum Tasshack pour le libellé ou None)
 # Identifiants MIoT tirés de dreame/types.py (DreameVacuumProperty).
@@ -79,6 +88,15 @@ PROPERTIES: dict[tuple[int, int], tuple[str, type[IntEnum] | None]] = {
     (10, 2): ("side_brush_left", None),
     (11, 1): ("filter_left", None),
     (11, 2): ("filter_time_left", None),
+    (16, 1): ("sensor_dirty_left", None),
+    (4, 27): ("child_lock", None),
+    (7, 1): ("volume", None),
+    (5, 1): ("dnd", None),
+    (5, 2): ("dnd_start", None),
+    (5, 3): ("dnd_end", None),
+    (5, 4): ("dnd_task", None),
+    (6, 7): ("multi_floor_map", None),
+    (6, 8): ("map_list", None),
 }
 
 
@@ -105,10 +123,25 @@ def enum_name(enum: type[IntEnum], value) -> str:
         return "UNKNOWN"
 
 
+class Account:
+    """Un compte Dreamehome : identifiants, session du compte et appareils."""
+
+    def __init__(self, index: int, email: str, password: str, region: str) -> None:
+        self.index = index
+        self.email = email
+        self.password = password
+        self.region = region
+        self.cloud: DreameVacuumDreameHomeCloudProtocol | None = None
+        self.status = "not_connected"
+        self.devices: list[dict] = []
+
+
 class Robot:
     """Un robot suivi : sa session cloud (HTTP + MQTT) et sa tâche de relecture."""
 
-    def __init__(self, did: str, model: str, cloud: DreameVacuumDreameHomeCloudProtocol) -> None:
+    def __init__(self, did: str, model: str, cloud: DreameVacuumDreameHomeCloudProtocol,
+                 account: Account | None = None) -> None:
+        self.account = account
         self.did = did
         self.model = model
         self.cloud = cloud
@@ -120,13 +153,19 @@ class Robot:
         self.saved_frame: Frame | None = None  # carte enregistrée (rism), qui porte les pièces
         self.map_time = 0.0
         self.live_map_time = 0.0
+        self.live_task: asyncio.Task | None = None
+        self.current_map_id: int | None = None  # carte en cours (id de la carte enregistrée)
+        self.virtual: dict = {}  # zones et murs virtuels de la carte (champ « vw »)
+        self.dnd_tasks: list | None = None  # plages « ne pas déranger » (5.4) si le robot les utilise
+        self.map_list_object: str | None = None
+        self.seg_inf: dict = {}
+        self.saved_map_status = -1
 
 
 class MyDreameDaemon(BaseDaemon):
     def __init__(self) -> None:
         super().__init__(on_start_cb=self.on_start, on_message_cb=self.on_message, on_stop_cb=self.on_stop)
-        self._cloud: DreameVacuumDreameHomeCloudProtocol | None = None
-        self._credentials: tuple[str, str, str] | None = None
+        self._accounts: list[Account] = []
         self._login_fingerprint: str | None = None
         self._login_time = 0.0
         self._login_lock = asyncio.Lock()
@@ -141,9 +180,26 @@ class MyDreameDaemon(BaseDaemon):
         if action == "login":
             if message.get("map_dir"):
                 self._map_dir = str(message["map_dir"])
-            await self._login(message.get("email", ""), message.get("password", ""), message.get("region", "eu"))
+            accounts = message.get("accounts")
+            if not isinstance(accounts, list):  # ancien format : un seul compte
+                accounts = [{k: message.get(k, "") for k in ("email", "password", "region")}]
+            await self._login(accounts)
         elif action == "list_devices":
             await self._send_devices()
+        elif action in ("clean_zones", "go_to", "select_map", "map_edit", "dnd"):
+            robot = self._robots.get(str(message.get("did", "")))
+            if robot is None:
+                self._logger.warning("Commande pour un robot non suivi : %s", mask(message.get("did")))
+            elif action == "clean_zones":
+                await self._clean_zones(robot, message.get("zones") or [], int(message.get("repeat") or 1))
+            elif action == "go_to":
+                await self._go_to(robot, message.get("x"), message.get("y"))
+            elif action == "select_map":
+                await self._update_map_data(robot, {"sm": {}, "mapid": int(message.get("map_id"))})
+            elif action == "map_edit":
+                await self._map_edit(robot, message)
+            else:
+                await self._set_dnd(robot, message.get("enabled"), message.get("start"), message.get("end"))
         elif action in ("get_rooms", "get_map", "clean_rooms"):
             robot = self._robots.get(str(message.get("did", "")))
             if robot is None:
@@ -174,16 +230,24 @@ class MyDreameDaemon(BaseDaemon):
 
     # ------------------------------------------------------------------ compte
 
-    async def _login(self, email: str, password: str, region: str) -> None:
-        if not email or not password:
-            await self.send_to_jeedom({"account": {"status": "missing_credentials"}})
+    async def _login(self, accounts: list[dict]) -> None:
+        """Connexion à chaque compte (3 au plus), puis suivi de leurs robots."""
+        wanted = [
+            Account(i, str(a.get("email") or ""), str(a.get("password") or ""), str(a.get("region") or "eu"))
+            for i, a in enumerate(accounts)
+        ]
+        wanted = [a for a in wanted if a.email and a.password]
+        if not wanted:
+            await self.send_to_jeedom({"account": {"status": "missing_credentials", "statuses": {}}})
             return
 
-        fingerprint = hashlib.sha256(f"{email}\n{password}\n{region}".encode()).hexdigest()
+        fingerprint = hashlib.sha256(
+            "\n".join(f"{a.index}\n{a.email}\n{a.password}\n{a.region}" for a in wanted).encode()
+        ).hexdigest()
         loop = asyncio.get_running_loop()
         async with self._login_lock:
             if (
-                self._cloud is not None
+                self._accounts
                 and fingerprint == self._login_fingerprint
                 and loop.time() - self._login_time < LOGIN_DEBOUNCE_S
             ):
@@ -191,45 +255,57 @@ class MyDreameDaemon(BaseDaemon):
                 return
 
             await self._disconnect()
-            self._logger.info("Connexion au compte %s (région %s)", mask(email), region)
-            cloud = DreameVacuumDreameHomeCloudProtocol(email, password, "dreame", region)
-
-            # La couche Tasshack est synchrone (threads) : on l'exécute hors de la boucle asyncio.
-            try:
-                logged = await loop.run_in_executor(None, cloud.login)
-            except Exception as ex:  # noqa: BLE001
-                self._logger.error("Erreur pendant la connexion : %s", ex)
-                logged = False
-
-            if not logged:
-                status = "auth_failed" if cloud.auth_failed else "error"
-                self._logger.warning("Connexion refusée (%s)", status)
-                await self.send_to_jeedom({"account": {"status": status}})
-                return
-
-            self._cloud = cloud
-            self._credentials = (email, password, region)
+            for account in wanted:
+                self._logger.info("Connexion au compte %d %s (région %s)", account.index + 1,
+                                  mask(account.email), account.region)
+                cloud = DreameVacuumDreameHomeCloudProtocol(account.email, account.password, "dreame", account.region)
+                # La couche Tasshack est synchrone (threads) : on l'exécute hors de la boucle asyncio.
+                try:
+                    logged = await loop.run_in_executor(None, cloud.login)
+                except Exception as ex:  # noqa: BLE001
+                    self._logger.error("Erreur pendant la connexion : %s", ex)
+                    logged = False
+                if logged:
+                    account.cloud = cloud
+                    account.status = "connected"
+                else:
+                    account.status = "auth_failed" if cloud.auth_failed else "error"
+                    self._logger.warning("Connexion au compte %d refusée (%s)", account.index + 1, account.status)
+            self._accounts = wanted
             self._login_fingerprint = fingerprint
             self._login_time = loop.time()
 
-            devices = await self._send_devices()
-            for device in devices:
-                if ".vacuum." in str(device.get("model", "")):
-                    await self._watch(device["did"], device["model"])
+            await self._send_devices()
+            for account in self._accounts:
+                for device in account.devices:
+                    if ".vacuum." in str(device.get("model", "")):
+                        await self._watch(account, device["did"], device["model"])
 
     async def _send_devices(self) -> list[dict]:
-        if self._cloud is None:
-            await self.send_to_jeedom({"account": {"status": "not_connected"}})
-            return []
-        devices = await asyncio.get_running_loop().run_in_executor(None, self._list_devices)
-        self._logger.info("Connecté, %d appareil(s) sur le compte", len(devices))
-        await self.send_to_jeedom({"account": {"status": "connected", "devices": devices}})
+        """Relit les appareils de chaque compte connecté et envoie l'état des comptes à Jeedom."""
+        loop = asyncio.get_running_loop()
+        devices: list[dict] = []
+        for account in self._accounts:
+            if account.cloud is None:
+                continue
+            account.devices = await loop.run_in_executor(None, self._list_devices, account)
+            self._logger.info("Compte %d : %d appareil(s)", account.index + 1, len(account.devices))
+            devices.extend(account.devices)
+        statuses = {str(a.index): a.status for a in self._accounts}
+        # « status » garde le sens d'avant : connecté si au moins un compte l'est.
+        if not self._accounts:
+            status = "not_connected"
+        elif any(a.status == "connected" for a in self._accounts):
+            status = "connected"
+        else:
+            status = self._accounts[0].status
+        await self.send_to_jeedom({"account": {"status": status, "statuses": statuses, "devices": devices}})
         for device in devices:
             await self.add_change(f"devices::{device['did']}::online", bool(device.get("online")))
         return devices
 
-    def _list_devices(self) -> list[dict]:
-        data = self._cloud.get_devices() if self._cloud else None
+    def _list_devices(self, account: Account) -> list[dict]:
+        data = account.cloud.get_devices() if account.cloud else None
         records = []
         if isinstance(data, dict):
             records = data.get("page", {}).get("records", []) or []
@@ -241,6 +317,7 @@ class MyDreameDaemon(BaseDaemon):
                     "model": d.get("model"),
                     "name": d.get("customName") or (d.get("deviceInfo") or {}).get("displayName"),
                     "online": d.get("online"),
+                    "account": account.index,
                 }
             )
             self._logger.debug("Appareil %s : %s", mask(d.get("did")), d.get("model"))
@@ -248,25 +325,24 @@ class MyDreameDaemon(BaseDaemon):
 
     # ------------------------------------------------------------------ robots
 
-    async def _watch(self, did: str, model: str) -> None:
+    async def _watch(self, account: Account, did: str, model: str) -> None:
         """Ouvre la session MQTT d'un robot, lit ses propriétés et lance la relecture périodique."""
-        if did in self._robots or self._credentials is None:
+        if did in self._robots or account.cloud is None:
             return
         loop = asyncio.get_running_loop()
 
         # Le premier robot réutilise la session du compte. Les suivants ouvrent leur
         # propre session (Tasshack gère un robot par session MQTT) avec le mot de passe,
         # pour ne pas partager un même refresh token entre deux sessions.
-        if not any(r.cloud is self._cloud for r in self._robots.values()):
-            cloud = self._cloud
+        if not any(r.cloud is account.cloud for r in self._robots.values()):
+            cloud = account.cloud
         else:
-            email, password, region = self._credentials
-            cloud = DreameVacuumDreameHomeCloudProtocol(email, password, "dreame", region)
+            cloud = DreameVacuumDreameHomeCloudProtocol(account.email, account.password, "dreame", account.region)
             if not await loop.run_in_executor(None, cloud.login):
                 self._logger.error("Connexion impossible pour le robot %s", mask(did))
                 return
 
-        robot = Robot(did, model, cloud)
+        robot = Robot(did, model, cloud, account)
         self._robots[did] = robot
         cloud._did = did  # même usage que Tasshack (device.py)
 
@@ -377,6 +453,8 @@ class MyDreameDaemon(BaseDaemon):
             self._logger.info("%d pièce(s) pour %s", len(rooms), mask(robot.did))
             await self.add_change(f"devices::{robot.did}::rooms", rooms)
         await self._store_map(robot, rendered)
+        if robot.current_map_id is not None:
+            await self.add_change(f"devices::{robot.did}::current_map", robot.current_map_id)
 
     def _read_map(self, robot: Robot) -> tuple[list[dict] | None, tuple[bytes, dict] | None]:
         """Demande une carte complète au robot, en extrait les pièces et l'image (appel bloquant)."""
@@ -415,6 +493,11 @@ class MyDreameDaemon(BaseDaemon):
                 robot.saved_frame = Frame(*decode_frame(payload["rism"]))
             except MapDecodeError as ex:
                 self._logger.warning("Carte enregistrée de %s illisible : %s", mask(robot.did), ex)
+        saved = robot.saved_frame.payload if robot.saved_frame is not None else {}
+        robot.current_map_id = robot.saved_frame.map_id if robot.saved_frame is not None else current.map_id
+        robot.virtual = payload.get("vw") or saved.get("vw") or {}
+        robot.seg_inf = saved.get("seg_inf") or payload.get("seg_inf") or {}
+        robot.saved_map_status = payload.get("ris", -1)
         return rooms, self._render(robot, current)
 
     def _render(self, robot: Robot, current: Frame) -> tuple[bytes, dict] | None:
@@ -469,6 +552,199 @@ class MyDreameDaemon(BaseDaemon):
         self._logger.debug("Carte de %s enregistrée (%d octets)", mask(robot.did), len(png))
         await self.add_change(f"devices::{robot.did}::map_time", int(time.time()))
 
+    # ------------------------------------------------------------------ carte en direct
+
+    def _update_live_map(self, robot: Robot) -> None:
+        """Pendant un déplacement, carte complète redemandée toutes les LIVE_MAP_S secondes.
+
+        Le robot envoie surtout des trames partielles (P) qu'on ne sait pas fusionner :
+        on redemande donc une trame complète, comme au démarrage.
+        """
+        try:
+            moving = int(robot.props.get("state", 0)) in MOVING_STATES
+        except (TypeError, ValueError):
+            moving = False
+        running = robot.live_task is not None and not robot.live_task.done()
+        if moving and not running:
+            robot.live_task = asyncio.create_task(self._live_loop(robot))
+        elif not moving and running:
+            robot.live_task.cancel()
+            robot.live_task = None
+            asyncio.create_task(self._fetch_map_later(robot, 10))  # carte de fin de trajet
+
+    async def _live_loop(self, robot: Robot) -> None:
+        try:
+            while True:
+                await asyncio.sleep(LIVE_MAP_S)
+                if time.monotonic() - robot.map_time >= LIVE_MAP_S - 5:
+                    await self._fetch_map(robot)
+        except asyncio.CancelledError:
+            pass
+
+    async def _fetch_map_later(self, robot: Robot, delay: float) -> None:
+        await asyncio.sleep(delay)
+        if self._robots.get(robot.did) is robot:
+            await self._fetch_map(robot)
+
+    # ------------------------------------------------------------------ zones et points
+
+    async def _clean_zones(self, robot: Robot, zones: list, repeat: int) -> None:
+        """Nettoyage de rectangles [x0, y0, x1, y1] en mm (coordonnées du robot), cf. clean_zone de Tasshack."""
+        suction = int(robot.props.get("suction_level", 1))
+        water = int(robot.props.get("water_volume", 2))
+        areas = []
+        for zone in zones:
+            try:
+                x0, x1 = sorted((float(zone[0]), float(zone[2])))
+                y0, y1 = sorted((float(zone[1]), float(zone[3])))
+            except (TypeError, ValueError, IndexError):
+                self._logger.warning("Zone invalide : %s", zone)
+                return
+            if x1 - x0 <= GO_TO_SIZE or y1 - y0 <= GO_TO_SIZE:
+                self._logger.warning("Zone trop petite (10 cm de côté au moins) : %s", zone)
+                return
+            areas.append([round(x0), round(y0), round(x1), round(y1), max(1, repeat), suction, water])
+        if not areas:
+            self._logger.warning("Nettoyage de zone demandé sans zone")
+            return
+        await self._start_custom(robot, ZONE_CLEANING_STATUS, {"areas": areas})
+
+    async def _go_to(self, robot: Robot, x, y) -> None:
+        """Envoie le robot sur un point : petit nettoyage de zone autour, comme go_to de Tasshack
+        pour les robots sans fonction « croisière » ; aspiration silencieuse, un passage."""
+        try:
+            x, y = float(x), float(y)
+        except (TypeError, ValueError):
+            self._logger.warning("Point invalide : %s, %s", x, y)
+            return
+        half = GO_TO_SIZE // 2
+        area = [round(x - half), round(y - half), round(x + half), round(y + half), 1, 0, 1]
+        await self._start_custom(robot, ZONE_CLEANING_STATUS, {"areas": [area]})
+
+    async def _start_custom(self, robot: Robot, status: int, parameters: dict) -> None:
+        value = json.dumps(parameters, separators=(",", ":"))
+        await self._call_action(robot, 4, 1, [{"piid": 1, "value": status}, {"piid": 10, "value": value}])
+
+    # ------------------------------------------------------------------ cartes (étages)
+
+    async def _map_list_changed(self, robot: Robot, value) -> None:
+        try:
+            info = json.loads(value) if isinstance(value, str) else value
+        except ValueError:
+            return
+        if not isinstance(info, dict):
+            return
+        name = info.get("object_name") or info.get("obj_name")
+        if name and name != robot.map_list_object:
+            robot.map_list_object = name
+            asyncio.create_task(self._fetch_map_list(robot))
+
+    async def _fetch_map_list(self, robot: Robot) -> None:
+        try:
+            maps = await asyncio.get_running_loop().run_in_executor(None, self._read_map_list, robot)
+        except Exception as ex:  # noqa: BLE001
+            self._logger.warning("Liste des cartes de %s illisible : %s", mask(robot.did), ex)
+            return
+        self._logger.info("%d carte(s) enregistrée(s) pour %s", len(maps), mask(robot.did))
+        await self.add_change(f"devices::{robot.did}::maps", maps)
+
+    def _read_map_list(self, robot: Robot) -> list[dict]:
+        """Cartes enregistrées (fichier désigné par 6.8, champ mapstr), cf. request_map_list de Tasshack."""
+        url = robot.cloud.get_interim_file_url(robot.map_list_object)
+        content = robot.cloud.get_file(url) if url else None
+        if not content:
+            raise MapDecodeError("fichier de la liste des cartes non téléchargé")
+        info = json.loads(content.decode())
+        maps = []
+        for index, entry in enumerate(info.get("mapstr") or []):
+            raw = entry.get("map")
+            if not raw and info.get("server") == 1 and entry.get("rismobj"):
+                file_url = robot.cloud.get_interim_file_url(entry["rismobj"])
+                data = robot.cloud.get_file(file_url) if file_url else None
+                raw = data.decode() if data else None
+            if not raw:
+                continue
+            try:
+                frame = Frame(*decode_frame(raw, model_iv(robot.model)))
+            except MapDecodeError as ex:
+                self._logger.debug("Carte %d illisible : %s", index, ex)
+                continue
+            maps.append({"id": frame.map_id, "name": entry.get("name") or f"Carte {index + 1}"})
+        return maps
+
+    # ------------------------------------------------------------------ édition de carte
+
+    async def _update_map_data(self, robot: Robot, data: dict) -> bool:
+        """Action UPDATE_MAP_DATA (6.2, paramètre 6.4) de Tasshack, puis relecture de la carte."""
+        value = json.dumps(data, separators=(",", ":"))
+        self._logger.info("Modification de carte sur %s : %s", mask(robot.did), value)
+        result = await self._send(
+            robot, "action", {"did": robot.did, "siid": 6, "aiid": 2, "in": [{"piid": 4, "value": value}]}
+        )
+        self._logger.info("Modification de carte : %s", self._result_text(result))
+        asyncio.create_task(self._fetch_map_later(robot, 5))
+        robot.map_list_object = None  # la liste des cartes sera relue à son prochain changement
+        return isinstance(result, dict) and result.get("code") == 0
+
+    async def _map_edit(self, robot: Robot, message: dict) -> None:
+        op = message.get("op")
+        map_id = robot.current_map_id
+        if map_id is None:
+            self._logger.warning("Carte inconnue : relisez la carte avant de la modifier")
+            return
+        if robot.props.get("state") is not None and int(robot.props["state"]) in MOVING_STATES:
+            self._logger.warning("Modification de carte refusée pendant un déplacement du robot")
+            return
+        try:
+            if op == "rename":
+                seg = int(message["room"])
+                name = str(message.get("name") or "").strip()
+                if not name:
+                    self._logger.warning("Nom de pièce vide")
+                    return
+                info = {"name": base64.b64encode(name.encode()).decode(), "type": 0, "index": 0}
+                room_id = (robot.seg_inf.get(str(seg)) or {}).get("roomID")
+                if room_id is not None:
+                    info["roomID"] = room_id
+                await self._update_map_data(robot, {"nsr": {str(seg): info}, "mapid": map_id})
+            elif op == "merge":
+                rooms = [int(r) for r in message.get("rooms") or []]
+                if len(rooms) != 2:
+                    self._logger.warning("Fusion : deux pièces attendues, reçu %s", rooms)
+                    return
+                await self._update_map_data(robot, {"msr": rooms, "mapid": map_id})
+            elif op == "split":
+                seg = int(message["room"])
+                line = [round(float(v)) for v in message.get("line") or []]
+                if len(line) != 4:
+                    self._logger.warning("Découpe : ligne [x0, y0, x1, y1] attendue")
+                    return
+                await self._update_map_data(robot, {"dsrid": line + [seg], "mapid": map_id})
+            elif op in ("add_no_go", "add_no_mop", "add_wall", "clear_virtual"):
+                virtual = {k: list(robot.virtual.get(k) or []) for k in ("line", "rect", "mop")}
+                if op == "clear_virtual":
+                    virtual = {"line": [], "rect": [], "mop": []}
+                else:
+                    coords = [round(float(v)) for v in message.get("coords") or []]
+                    if len(coords) != 4:
+                        self._logger.warning("Coordonnées [x0, y0, x1, y1] attendues")
+                        return
+                    if op == "add_wall":
+                        virtual["line"].append(coords)
+                    else:
+                        x0, x1 = sorted((coords[0], coords[2]))
+                        y0, y1 = sorted((coords[1], coords[3]))
+                        virtual["rect" if op == "add_no_go" else "mop"].append([x0, y0, x1, y1])
+                payload = dict(virtual)
+                if robot.saved_map_status != 2:  # même règle que set_restricted_zone
+                    payload["temp"] = {}
+                if await self._update_map_data(robot, {"vw": payload}):
+                    robot.virtual = virtual  # pour une modification suivante avant la relecture
+            else:
+                self._logger.warning("Modification de carte inconnue : %s", op)
+        except (KeyError, TypeError, ValueError) as ex:
+            self._logger.warning("Modification de carte invalide (%s) : %s", op, ex)
+
     async def _clean_rooms(self, robot: Robot, room_ids: list, repeat: int) -> None:
         ids = [int(r) for r in room_ids]
         if not ids:
@@ -493,24 +769,85 @@ class MyDreameDaemon(BaseDaemon):
             return
         key, enum = mapping
         robot.props[key] = value
+        if key == "dnd_task":
+            await self._publish_dnd_task(robot, value)
+            return
+        if key == "map_list":
+            await self._map_list_changed(robot, value)
+            return
+        if isinstance(value, bool):
+            value = int(value)
         base = f"devices::{robot.did}::{key}"
         await self.add_change(base, value)
         if enum is not None:
             await self.add_change(f"{base}_name", enum_name(enum, value))
+        if key == "state":
+            self._update_live_map(robot)
+
+    # ------------------------------------------------------------------ réglages
+
+    async def _publish_dnd_task(self, robot: Robot, value) -> None:
+        """Robots à plages « ne pas déranger » (5.4) : la première plage tient lieu de 5.1 à 5.3."""
+        try:
+            tasks = json.loads(value) if isinstance(value, str) else value
+        except ValueError:
+            return
+        if not isinstance(tasks, list):
+            return
+        robot.dnd_tasks = tasks
+        if tasks and isinstance(tasks[0], dict):
+            first = tasks[0]
+            await self.add_change(f"devices::{robot.did}::dnd", int(bool(first.get("en"))))
+            await self.add_change(f"devices::{robot.did}::dnd_start", str(first.get("st", "")))
+            await self.add_change(f"devices::{robot.did}::dnd_end", str(first.get("et", "")))
+
+    async def _set_dnd(self, robot: Robot, enabled, start, end) -> None:
+        """Même logique que set_dnd / set_dnd_start / set_dnd_end / set_dnd_tasks de Tasshack."""
+        pattern = re.compile(r"([0-1][0-9]|2[0-3]):[0-5][0-9]$")
+        for value in (start, end):
+            if value is not None and not pattern.match(str(value)):
+                self._logger.warning("Heure « ne pas déranger » invalide (HH:MM attendu) : %s", value)
+                return
+        if robot.dnd_tasks is not None:
+            tasks = [dict(t) for t in robot.dnd_tasks if isinstance(t, dict)]
+            if not tasks:
+                tasks = [{"id": 1, "en": False, "st": "22:00", "et": "08:00", "wk": 127, "ss": 0}]
+            if enabled is not None:
+                tasks[0]["en"] = bool(enabled)
+            if start is not None:
+                tasks[0]["st"] = str(start)
+            if end is not None:
+                tasks[0]["et"] = str(end)
+            if tasks[0].get("st") == tasks[0].get("et"):
+                self._logger.warning("Début et fin « ne pas déranger » identiques")
+                return
+            await self._set_property(robot, 5, 4, json.dumps(tasks, separators=(",", ":")))
+            await self._publish_dnd_task(robot, tasks)
+            return
+        if enabled is not None:
+            await self._set_property(robot, 5, 1, bool(enabled))
+        if start is not None:
+            await self._set_property(robot, 5, 2, str(start))
+        if end is not None:
+            await self._set_property(robot, 5, 3, str(end))
+        await self._read_properties(robot)
 
     # ------------------------------------------------------------------ arrêt
 
     async def _disconnect(self) -> None:
         loop = asyncio.get_running_loop()
         clouds = {id(r.cloud): r.cloud for r in self._robots.values()}
-        if self._cloud is not None:
-            clouds[id(self._cloud)] = self._cloud
+        for account in self._accounts:
+            if account.cloud is not None:
+                clouds[id(account.cloud)] = account.cloud
         for robot in self._robots.values():
             if robot.poll_task is not None:
                 robot.poll_task.cancel()
+        for robot in self._robots.values():
+            if robot.live_task is not None:
+                robot.live_task.cancel()
         self._robots = {}
-        self._cloud = None
-        self._credentials = None
+        self._accounts = []
         self._login_fingerprint = None
         for cloud in clouds.values():
             try:

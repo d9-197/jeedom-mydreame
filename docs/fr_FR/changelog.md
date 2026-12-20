@@ -1,5 +1,17 @@
 # Journal des modifications
 
+## 20/12/2026 (3)
+
+- Remise à zéro des consommables (brosses, filtre, capteurs), usure des capteurs.
+- Volume, verrouillage enfant, plage « ne pas déranger ».
+- Nettoyage de zones tracées sur la carte, envoi du robot sur un point.
+- Carte relue pendant les déplacements du robot.
+- Choix de la carte (étage) parmi les cartes enregistrées.
+- Jusqu'à trois comptes Dreamehome.
+- Édition de la carte : renommer, fusionner, découper des pièces, zones interdites,
+  zones sans serpillière, murs virtuels.
+- Disposition de la tuile mise à jour (3 lignes).
+
 ## 20/12/2026 (2)
 
 - Sélection des pièces à nettoyer en cliquant sur la carte.

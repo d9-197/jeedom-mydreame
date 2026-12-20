@@ -38,7 +38,7 @@ class mydreame extends eqLogic {
             }
         }
         $return['launchable'] = 'ok';
-        if (config::byKey('email', __CLASS__) == '' || config::byKey('password', __CLASS__) == '') {
+        if (count(self::getAccounts()) == 0) {
             $return['launchable'] = 'nok';
             $return['launchable_message'] = __('Renseignez l\'e-mail et le mot de passe du compte Dreamehome', __FILE__);
         }
@@ -64,19 +64,26 @@ class mydreame extends eqLogic {
             'advice' => $deamon['state'] == 'ok' ? '' : __('Démarrez le démon depuis la page du plugin', __FILE__),
             'state' => $deamon['state'] == 'ok',
         );
-        $status = config::byKey('account_status', __CLASS__, 'stopped');
+        $statuses = config::byKey('account_statuses', __CLASS__, array());
+        if (!is_array($statuses)) {
+            $statuses = json_decode((string) $statuses, true) ?: array();
+        }
         $advices = array(
             'auth_failed' => __('Vérifiez e-mail, mot de passe et région dans la configuration', __FILE__),
             'missing_credentials' => __('Renseignez le compte Dreamehome dans la configuration', __FILE__),
             'error' => __('Consultez le log mydreame_daemon', __FILE__),
             'not_connected' => __('Redémarrez le démon', __FILE__),
         );
-        $return[] = array(
-            'test' => __('Compte Dreamehome', __FILE__),
-            'result' => $status,
-            'advice' => isset($advices[$status]) ? $advices[$status] : '',
-            'state' => $status == 'connected',
-        );
+        foreach (self::getAccounts() as $index => $account) {
+            $status = isset($statuses[(string) $index]) ? $statuses[(string) $index]
+                : ($index == 0 ? config::byKey('account_status', __CLASS__, 'stopped') : 'not_connected');
+            $return[] = array(
+                'test' => __('Compte Dreamehome', __FILE__) . ' ' . ($index + 1) . ' (' . self::redact($account['email']) . ')',
+                'result' => $status,
+                'advice' => isset($advices[$status]) ? $advices[$status] : '',
+                'state' => $status == 'connected',
+            );
+        }
         foreach (self::byType(__CLASS__, true) as $eqLogic) {
             $online = $eqLogic->getCmd('info', 'online');
             $value = is_object($online) ? $online->execCmd() : null;
@@ -174,13 +181,43 @@ class mydreame extends eqLogic {
         return true;
     }
 
+    const MAX_ACCOUNTS = 3;
+
+    /**
+     * Suffixe des clés de configuration du compte n (0, 1, 2) : '' puis '2', '3'.
+     */
+    public static function accountSuffix($index) {
+        return $index == 0 ? '' : (string) ($index + 1);
+    }
+
+    /**
+     * Comptes renseignés : array(index => array(email, password, region)).
+     */
+    public static function getAccounts() {
+        $accounts = array();
+        for ($i = 0; $i < self::MAX_ACCOUNTS; $i++) {
+            $suffix = self::accountSuffix($i);
+            $email = trim((string) config::byKey('email' . $suffix, __CLASS__));
+            $password = (string) config::byKey('password' . $suffix, __CLASS__);
+            if ($email != '' && $password != '') {
+                $accounts[$i] = array('email' => $email, 'password' => $password,
+                    'region' => config::byKey('region' . $suffix, __CLASS__, 'eu'));
+            }
+        }
+        return $accounts;
+    }
+
     public static function sendLogin() {
-        log::add(__CLASS__, 'debug', 'Envoi du compte au démon (' . self::redact(config::byKey('email', __CLASS__)) . ')');
+        $accounts = self::getAccounts();
+        log::add(__CLASS__, 'debug', 'Envoi de ' . count($accounts) . ' compte(s) au démon');
+        $list = array();
+        for ($i = 0; $i < self::MAX_ACCOUNTS; $i++) {
+            // Les comptes vides sont envoyés vides pour garder leur numéro
+            $list[] = isset($accounts[$i]) ? $accounts[$i] : array('email' => '', 'password' => '', 'region' => 'eu');
+        }
         return self::sendToDaemon(array(
             'action' => 'login',
-            'email' => config::byKey('email', __CLASS__),
-            'password' => config::byKey('password', __CLASS__),
-            'region' => config::byKey('region', __CLASS__, 'eu'),
+            'accounts' => $list,
             // Dossier où le démon écrit les images des cartes (lues par core/php/mydreameMap.php)
             'map_dir' => self::getMapDir(),
         ));
@@ -218,13 +255,17 @@ class mydreame extends eqLogic {
             $account = $message['account'];
             $status = isset($account['status']) ? $account['status'] : 'unknown';
             config::save('account_status', $status, __CLASS__);
+            if (isset($account['statuses']) && is_array($account['statuses'])) {
+                config::save('account_statuses', json_encode($account['statuses']), __CLASS__);
+            }
             if (isset($account['devices']) && is_array($account['devices'])) {
                 config::save('account_devices', json_encode($account['devices']), __CLASS__);
                 config::save('account_devices_time', time(), __CLASS__);
             }
             log::add(__CLASS__, 'info', 'Compte Dreamehome : ' . $status
                 . (isset($account['devices']) ? ', ' . count($account['devices']) . ' appareil(s)' : ''));
-            if ($status == 'auth_failed') {
+            $statuses = isset($account['statuses']) && is_array($account['statuses']) ? $account['statuses'] : array();
+            if ($status == 'auth_failed' || in_array('auth_failed', $statuses)) {
                 message::add(__CLASS__, __('Connexion au compte Dreamehome refusée : vérifiez e-mail, mot de passe et région', __FILE__), '', 'authFailed');
             } else {
                 message::removeAll(__CLASS__, 'authFailed');
@@ -237,7 +278,8 @@ class mydreame extends eqLogic {
     // Propriétés à libellé : le démon envoie <clé> (code) et <clé>_name (nom Tasshack).
     const ENUM_KEYS = array('state', 'status', 'error', 'charging_status', 'suction_level', 'water_volume');
     const VALUE_KEYS = array('online', 'battery', 'cleaning_time', 'cleaned_area', 'main_brush_left', 'side_brush_left', 'filter_left',
-        'main_brush_time_left', 'side_brush_time_left', 'filter_time_left');
+        'main_brush_time_left', 'side_brush_time_left', 'filter_time_left', 'sensor_dirty_left',
+        'volume', 'child_lock', 'dnd', 'dnd_start', 'dnd_end', 'current_map');
 
     private static $labels = null;
 
@@ -258,6 +300,8 @@ class mydreame extends eqLogic {
         foreach ($values as $key => $value) {
             if ($key == 'rooms' && is_array($value)) {
                 $this->updateRooms($value);
+            } elseif ($key == 'maps' && is_array($value)) {
+                $this->updateMaps($value);
             } elseif ($key == 'map_time') {
                 // L'image est déjà écrite ; la valeur (horodatage) sert à recharger le widget.
                 $this->checkAndUpdateCmd('map', intval($value));
@@ -316,6 +360,31 @@ class mydreame extends eqLogic {
             return $r['name'] . ' (' . $r['id'] . ')';
         }, $list)));
         log::add(__CLASS__, 'info', $this->getHumanName() . ' : ' . count($list) . ' pièce(s)');
+    }
+
+    /**
+     * Cartes enregistrées (étages) : liste de « Changer de carte » et info « Cartes ».
+     */
+    public function updateMaps(array $maps) {
+        $listValue = array();
+        $names = array();
+        foreach ($maps as $map) {
+            if (!isset($map['id'])) {
+                continue;
+            }
+            $name = trim((string) (isset($map['name']) ? $map['name'] : ''));
+            if ($name === '') {
+                $name = 'Carte ' . intval($map['id']);
+            }
+            $listValue[] = intval($map['id']) . '|' . str_replace(array('|', ';'), ' ', $name);
+            $names[] = $name . ' (' . intval($map['id']) . ')';
+        }
+        $cmd = $this->getCmd('action', 'select_map');
+        if (is_object($cmd)) {
+            $cmd->setConfiguration('listValue', implode(';', $listValue));
+            $cmd->save();
+        }
+        $this->checkAndUpdateCmd('maps', implode(', ', $names));
     }
 
     /**
@@ -394,6 +463,10 @@ class mydreame extends eqLogic {
                     $cmd->setConfiguration($key, $def[$key]);
                 }
             }
+            if (array_key_exists('setValue', $def)) {
+                // Valeur fixe envoyée par la commande (JSON : true, false, nombre)
+                $cmd->setConfiguration('setValue', json_encode($def['setValue']));
+            }
             if (isset($def['value'])) {
                 $info = $this->getCmd('info', $def['value']);
                 if (is_object($info)) {
@@ -412,10 +485,10 @@ class mydreame extends eqLogic {
 
     /*     * ************************* Disposition de la tuile *************** */
 
-    const LAYOUT_VERSION = 1;
+    const LAYOUT_VERSION = 2;
 
-    // Tableau 2 x 2 : carte en haut à gauche, état et commandes en haut à droite,
-    // compteurs du nettoyage en bas à gauche, usure en bas à droite.
+    // Tableau 3 x 2 : carte | état et commandes ; dernier nettoyage | usure et remises
+    // à zéro ; volume et verrouillage | ne pas déranger.
     // Valeur : array(ligne, colonne, retour à la ligne après la commande).
     const LAYOUT = array(
         'map' => array(1, 1, 0),
@@ -434,17 +507,34 @@ class mydreame extends eqLogic {
         'clean_room' => array(1, 2, 1),
         'set_suction_level' => array(1, 2, 1),
         'set_water_volume' => array(1, 2, 1),
+        'select_map' => array(1, 2, 1),
         'cleaning_time' => array(2, 1, 0),
         'cleaned_area' => array(2, 1, 0),
         'main_brush_left' => array(2, 2, 0),
-        'main_brush_time_left' => array(2, 2, 1),
+        'main_brush_time_left' => array(2, 2, 0),
+        'reset_main_brush' => array(2, 2, 1),
         'side_brush_left' => array(2, 2, 0),
-        'side_brush_time_left' => array(2, 2, 1),
+        'side_brush_time_left' => array(2, 2, 0),
+        'reset_side_brush' => array(2, 2, 1),
         'filter_left' => array(2, 2, 0),
-        'filter_time_left' => array(2, 2, 1),
+        'filter_time_left' => array(2, 2, 0),
+        'reset_filter' => array(2, 2, 1),
+        'sensor_dirty_left' => array(2, 2, 0),
+        'reset_sensor' => array(2, 2, 1),
+        'set_volume' => array(3, 1, 1),
+        'child_lock' => array(3, 1, 0),
+        'child_lock_on' => array(3, 1, 0),
+        'child_lock_off' => array(3, 1, 1),
+        'dnd' => array(3, 2, 0),
+        'dnd_on' => array(3, 2, 0),
+        'dnd_off' => array(3, 2, 1),
+        'dnd_start' => array(3, 2, 0),
+        'dnd_end' => array(3, 2, 1),
     );
-    // Masquées : la valeur est déjà affichée par la liste de réglage, ou la commande fait doublon.
-    const LAYOUT_HIDDEN = array('suction_level', 'water_volume', 'rooms', 'refresh_rooms');
+    // Masquées : la valeur est déjà affichée ailleurs, la commande fait doublon, ou elle
+    // sert au widget de la carte et aux scénarios (messages).
+    const LAYOUT_HIDDEN = array('suction_level', 'water_volume', 'rooms', 'refresh_rooms', 'volume',
+        'maps', 'current_map', 'clean_zones', 'go_to', 'map_edit', 'set_dnd_start', 'set_dnd_end');
 
     /**
      * Disposition « tableau » de Jeedom, appliquée une fois par version de LAYOUT_VERSION.
@@ -452,7 +542,7 @@ class mydreame extends eqLogic {
      */
     public function applyDefaultLayout() {
         $this->setDisplay('layout::dashboard', 'table');
-        $this->setDisplay('layout::dashboard::table::nbLine', 2);
+        $this->setDisplay('layout::dashboard::table::nbLine', 3);
         $this->setDisplay('layout::dashboard::table::nbColumn', 2);
         $this->setDisplay('layout::dashboard::table::parameters', array(
             'center' => 1,
@@ -477,7 +567,7 @@ class mydreame extends eqLogic {
             if (isset(self::LAYOUT[$cmd->getLogicalId()])) {
                 continue;
             }
-            $this->setDisplay('layout::dashboard::table::cmd::' . $cmd->getId() . '::line', 2);
+            $this->setDisplay('layout::dashboard::table::cmd::' . $cmd->getId() . '::line', 3);
             $this->setDisplay('layout::dashboard::table::cmd::' . $cmd->getId() . '::column', 2);
             if (in_array($cmd->getLogicalId(), self::LAYOUT_HIDDEN)) {
                 $cmd->setIsVisible(0);
@@ -586,6 +676,30 @@ class mydreame extends eqLogic {
         self::resendLoginIfRunning();
     }
 
+    public static function postConfig_email2($value) {
+        self::resendLoginIfRunning();
+    }
+
+    public static function postConfig_password2($value) {
+        self::resendLoginIfRunning();
+    }
+
+    public static function postConfig_region2($value) {
+        self::resendLoginIfRunning();
+    }
+
+    public static function postConfig_email3($value) {
+        self::resendLoginIfRunning();
+    }
+
+    public static function postConfig_password3($value) {
+        self::resendLoginIfRunning();
+    }
+
+    public static function postConfig_region3($value) {
+        self::resendLoginIfRunning();
+    }
+
     private static function resendLoginIfRunning() {
         $info = self::deamon_info();
         if ($info['state'] == 'ok' && $info['launchable'] == 'ok') {
@@ -598,6 +712,37 @@ class mydreameCmd extends cmd {
 
     public function dontRemoveCmd() {
         return true;
+    }
+
+    /**
+     * Liste de n-uplets de nombres : JSON [[...], ...] ou [...], ou texte « a,b,c,d; e,f,g,h ».
+     */
+    public static function parseCoordsList($text, $size) {
+        $text = trim((string) $text);
+        $data = json_decode($text, true);
+        if (!is_array($data)) {
+            $data = array();
+            foreach (preg_split('/;/', $text) as $part) {
+                if (trim($part) !== '') {
+                    $data[] = array_map('trim', explode(',', $part));
+                }
+            }
+        } elseif (count($data) > 0 && !is_array($data[0])) {
+            $data = array($data);
+        }
+        $result = array();
+        foreach ($data as $item) {
+            if (!is_array($item) || count($item) != $size) {
+                return array();
+            }
+            foreach ($item as $value) {
+                if (!is_numeric($value)) {
+                    return array();
+                }
+            }
+            $result[] = array_map('floatval', array_values($item));
+        }
+        return $result;
     }
 
     public function execute($_options = array()) {
@@ -617,6 +762,46 @@ class mydreameCmd extends cmd {
                 }
                 $params = array('action' => 'clean_rooms', 'rooms' => array(intval($_options['select'])));
                 break;
+            case 'clean_zones':
+                // Message : [[x0, y0, x1, y1], ...] en mm, ou « x0,y0,x1,y1 » pour une zone
+                $params = array('action' => 'clean_zones', 'zones' => self::parseCoordsList(isset($_options['message']) ? $_options['message'] : '', 4));
+                if (count($params['zones']) == 0) {
+                    throw new Exception(__('Zones attendues : [[x0,y0,x1,y1], ...] ou x0,y0,x1,y1', __FILE__));
+                }
+                break;
+            case 'go_to':
+                $point = self::parseCoordsList(isset($_options['message']) ? $_options['message'] : '', 2);
+                if (count($point) != 1) {
+                    throw new Exception(__('Point attendu : x,y (en mm)', __FILE__));
+                }
+                $params = array('action' => 'go_to', 'x' => $point[0][0], 'y' => $point[0][1]);
+                break;
+            case 'select_map':
+                if (!isset($_options['select']) || $_options['select'] === '') {
+                    throw new Exception(__('Choisissez une carte', __FILE__));
+                }
+                $params = array('action' => 'select_map', 'map_id' => intval($_options['select']));
+                break;
+            case 'map_edit':
+                // Message JSON : {"op": "rename"|"merge"|"split"|"add_no_go"|"add_no_mop"|"add_wall"|"clear_virtual", ...}
+                $edit = json_decode(isset($_options['message']) ? $_options['message'] : '', true);
+                if (!is_array($edit) || !isset($edit['op'])) {
+                    throw new Exception(__('Modification de carte invalide (JSON attendu avec « op »)', __FILE__));
+                }
+                $params = array_merge($edit, array('action' => 'map_edit'));
+                break;
+            case 'dnd_on':
+            case 'dnd_off':
+                $params = array('action' => 'dnd', 'enabled' => $this->getLogicalId() == 'dnd_on');
+                break;
+            case 'set_dnd_start':
+            case 'set_dnd_end':
+                $time = trim(isset($_options['message']) ? $_options['message'] : '');
+                if (!preg_match('/^([01][0-9]|2[0-3]):[0-5][0-9]$/', $time)) {
+                    throw new Exception(__('Heure attendue au format HH:MM', __FILE__));
+                }
+                $params = array('action' => 'dnd', ($this->getLogicalId() == 'set_dnd_start' ? 'start' : 'end') => $time);
+                break;
             case 'clean_rooms':
                 $ids = $eqLogic->resolveRooms(isset($_options['message']) ? $_options['message'] : '');
                 if (count($ids) == 0) {
@@ -631,6 +816,10 @@ class mydreameCmd extends cmd {
                 }
                 if ($this->getConfiguration('aiid') !== '') {
                     $params = array('action' => 'action', 'siid' => intval($siid), 'aiid' => intval($this->getConfiguration('aiid')));
+                } elseif ($this->getConfiguration('setValue') !== '') {
+                    $params = array('action' => 'set_property', 'siid' => intval($siid), 'piid' => intval($this->getConfiguration('piid')), 'value' => is_string($this->getConfiguration('setValue')) ? json_decode($this->getConfiguration('setValue'), true) : $this->getConfiguration('setValue'));
+                } elseif ($this->getSubType() == 'slider' && isset($_options['slider']) && $_options['slider'] !== '') {
+                    $params = array('action' => 'set_property', 'siid' => intval($siid), 'piid' => intval($this->getConfiguration('piid')), 'value' => intval($_options['slider']));
                 } elseif ($this->getSubType() == 'select' && isset($_options['select']) && $_options['select'] !== '') {
                     $params = array('action' => 'set_property', 'siid' => intval($siid), 'piid' => intval($this->getConfiguration('piid')), 'value' => intval($_options['select']));
                 } else {

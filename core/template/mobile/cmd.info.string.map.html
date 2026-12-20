@@ -3,44 +3,94 @@
     <div class="cmdName">#name_display#</div>
   </div>
   <div class="content">
+    <div class="mydreameTools" style="display:none;margin-bottom:4px;">
+      <a class="btn btn-xs btn-primary mydreameMode" data-mode="rooms" title="{{Cliquer sur les pièces à nettoyer}}">{{Pièces}}</a>
+      <a class="btn btn-xs btn-default mydreameMode" data-mode="zone" title="{{Tracer un ou plusieurs rectangles à nettoyer}}">{{Zone}}</a>
+      <a class="btn btn-xs btn-default mydreameMode" data-mode="point" title="{{Cliquer sur le point où envoyer le robot}}">{{Point}}</a>
+      <select class="mydreameEdit input-xs" title="{{Modifier la carte enregistrée du robot}}" style="max-width:140px;">
+        <option value="">{{Édition…}}</option>
+        <option value="rename">{{Renommer une pièce}}</option>
+        <option value="merge">{{Fusionner deux pièces}}</option>
+        <option value="split">{{Découper une pièce}}</option>
+        <option value="add_no_go">{{Ajouter une zone interdite}}</option>
+        <option value="add_no_mop">{{Ajouter une zone sans serpillière}}</option>
+        <option value="add_wall">{{Ajouter un mur virtuel}}</option>
+        <option value="clear_virtual">{{Supprimer zones et murs virtuels}}</option>
+      </select>
+    </div>
     <div class="mydreameMapBox" style="position:relative;display:none;max-width:480px;margin:auto;">
-      <img class="mydreameMap" alt="" style="display:block;width:100%;height:auto;cursor:pointer;">
+      <img class="mydreameMap" alt="" draggable="false" style="display:block;width:100%;height:auto;cursor:crosshair;touch-action:none;user-select:none;">
       <canvas class="mydreameSel" style="position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;"></canvas>
     </div>
     <span class="mydreameNoMap">{{Pas encore de carte}}</span>
+    <div class="mydreameHint" style="font-size:0.9em;opacity:0.8;"></div>
     <div class="mydreameSelBar" style="display:none;margin-top:4px;">
       <span class="mydreameSelNames"></span><br>
-      <a class="btn btn-xs btn-success mydreameClean"><i class="fas fa-play"></i> {{Nettoyer la sélection}}</a>
+      <a class="btn btn-xs btn-success mydreameGo"><i class="fas fa-play"></i> <span class="mydreameGoLabel"></span></a>
       <a class="btn btn-xs btn-default mydreameClear"><i class="fas fa-times"></i> {{Effacer}}</a>
     </div>
   </div>
   <script>
     (function() {
-      // Sélection des pièces au clic : les zones (numéro de pièce par case de la
-      // carte) viennent de mydreameMap.php?format=json, écrites avec l'image par le démon.
+      // Carte interactive. Les zones (numéro de pièce par case et passage pixel ->
+      // coordonnées du robot) viennent de mydreameMap.php?format=json, écrites par le démon.
       let cmd = document.querySelector('.cmd[data-cmd_uid="#uid#"]')
       if (!cmd) return
       let base = 'plugins/mydreame/core/php/mydreameMap.php?id=#eqLogic_id#'
-      let box = cmd.querySelector('.mydreameMapBox')
-      let img = cmd.querySelector('.mydreameMap')
-      let canvas = cmd.querySelector('.mydreameSel')
-      let empty = cmd.querySelector('.mydreameNoMap')
-      let bar = cmd.querySelector('.mydreameSelBar')
-      let zones = null
-      let cells = null
-      let selected = []
+      let q = function(sel) { return cmd.querySelector(sel) }
+      let box = q('.mydreameMapBox'), img = q('.mydreameMap'), canvas = q('.mydreameSel')
+      let empty = q('.mydreameNoMap'), bar = q('.mydreameSelBar'), tools = q('.mydreameTools')
+      let editSelect = q('.mydreameEdit'), hint = q('.mydreameHint')
+      let zones = null, cells = null
+      let mode = 'rooms'      // rooms, zone, point, ou une opération d'édition
+      let selected = []       // pièces (modes rooms et merge)
+      let rects = []          // rectangles tracés, en pixels de l'image [x0, y0, x1, y1]
+      let point = null        // [x, y] en pixels de l'image
+      let drag = null         // tracé en cours [x0, y0, x1, y1]
+
+      const HINTS = {
+        rooms: '{{Cliquez sur les pièces à nettoyer.}}',
+        zone: '{{Tracez un ou plusieurs rectangles à nettoyer.}}',
+        point: '{{Cliquez sur le point où envoyer le robot.}}',
+        rename: '{{Cliquez sur la pièce à renommer.}}',
+        merge: '{{Cliquez sur deux pièces voisines à fusionner.}}',
+        split: '{{Tracez la ligne de découpe à travers la pièce.}}',
+        add_no_go: '{{Tracez la zone interdite.}}',
+        add_no_mop: '{{Tracez la zone sans serpillière.}}',
+        add_wall: '{{Tracez le mur virtuel.}}'
+      }
+      const WARNING = '{{Cette modification est envoyée au robot et change sa carte enregistrée. Avez-vous sauvegardé la carte dans l’application Dreamehome ?}}'
 
       function notify(message, level) {
-        if (typeof jeedomUtils !== 'undefined' && jeedomUtils.showAlert) {
-          jeedomUtils.showAlert({ message: message, level: level })
-        } else {
-          alert(message)
-        }
+        if (typeof jeedomUtils !== 'undefined' && jeedomUtils.showAlert) jeedomUtils.showAlert({ message: message, level: level })
+        else alert(message)
       }
-
       function roomName(id) {
         return (zones && zones.rooms && zones.rooms[id]) ? zones.rooms[id] : '{{Pièce}} ' + id
       }
+      function toPixel(event) {
+        let ratio = img.naturalWidth / img.clientWidth
+        return [event.offsetX * ratio, event.offsetY * ratio]
+      }
+      function roomAt(px, py) {
+        if (!zones || !cells) return 0
+        let x = Math.floor((px - zones.padding) / zones.scale), y = Math.floor((py - zones.padding) / zones.scale)
+        if (x < 0 || y < 0 || x >= zones.width || y >= zones.height) return 0
+        return cells[y * zones.width + x]
+      }
+      // Pixel de l'image -> coordonnées du robot en mm (inverse du dessin, cf. map_render.py)
+      function toWorld(px, py) {
+        let t = zones.transform, cw = t.width0, ch = t.height0, x = px, y = py
+        if (t.rotation == 90) { x = cw - py; y = px }
+        else if (t.rotation == 180) { x = cw - px; y = ch - py }
+        else if (t.rotation == 270) { x = py; y = ch - px }
+        return [Math.round(t.ax * x + t.bx), Math.round(t.ay * y + t.by)]
+      }
+      function segmentWorld(s) {
+        return toWorld(s[0], s[1]).concat(toWorld(s[2], s[3]))
+      }
+      function isLineMode() { return mode == 'split' || mode == 'add_wall' }
+      function isRectMode() { return mode == 'zone' || mode == 'add_no_go' || mode == 'add_no_mop' }
 
       function draw() {
         canvas.width = img.naturalWidth
@@ -56,8 +106,66 @@
             }
           }
         }
-        bar.style.display = selected.length ? '' : 'none'
-        cmd.querySelector('.mydreameSelNames').textContent = selected.map(roomName).join(', ')
+        let lw = Math.max(2, canvas.width / 300)
+        ctx.lineWidth = lw
+        let shapes = rects.slice()
+        if (drag && isRectMode()) shapes.push(drag)
+        shapes.forEach(function(r) {
+          ctx.fillStyle = mode == 'add_no_go' ? 'rgba(199,0,0,0.25)' : mode == 'add_no_mop' ? 'rgba(153,0,210,0.25)' : 'rgba(34,109,242,0.3)'
+          ctx.strokeStyle = mode == 'add_no_go' ? '#c70000' : mode == 'add_no_mop' ? '#9900d2' : '#226df2'
+          ctx.fillRect(Math.min(r[0], r[2]), Math.min(r[1], r[3]), Math.abs(r[2] - r[0]), Math.abs(r[3] - r[1]))
+          ctx.strokeRect(Math.min(r[0], r[2]), Math.min(r[1], r[3]), Math.abs(r[2] - r[0]), Math.abs(r[3] - r[1]))
+        })
+        if (drag && isLineMode()) {
+          ctx.strokeStyle = '#c70000'
+          ctx.lineWidth = lw * 2
+          ctx.beginPath(); ctx.moveTo(drag[0], drag[1]); ctx.lineTo(drag[2], drag[3]); ctx.stroke()
+        }
+        if (point) {
+          ctx.fillStyle = '#226df2'
+          ctx.beginPath(); ctx.arc(point[0], point[1], lw * 4, 0, 2 * Math.PI); ctx.fill()
+        }
+        // Barre d'action selon le mode
+        let label = '', names = ''
+        if (mode == 'rooms' && selected.length) { label = '{{Nettoyer la sélection}}'; names = selected.map(roomName).join(', ') }
+        else if (mode == 'zone' && rects.length) { label = '{{Nettoyer les zones}} (' + rects.length + ')' }
+        else if (mode == 'point' && point) { label = '{{Aller à ce point}}' }
+        else if (mode == 'merge' && selected.length) {
+          names = selected.map(roomName).join(' + ')
+          label = selected.length == 2 ? '{{Fusionner}}' : ''
+        }
+        q('.mydreameGoLabel').textContent = label
+        q('.mydreameGo').style.display = label ? '' : 'none'
+        q('.mydreameSelNames').textContent = names
+        bar.style.display = (label || names) ? '' : 'none'
+        hint.textContent = HINTS[mode] || ''
+      }
+
+      function reset() { selected = []; rects = []; point = null; drag = null; draw() }
+
+      function setMode(newMode) {
+        mode = newMode
+        cmd.querySelectorAll('.mydreameMode').forEach(function(b) {
+          b.classList.toggle('btn-primary', b.dataset.mode == mode)
+          b.classList.toggle('btn-default', b.dataset.mode != mode)
+        })
+        if (['rooms', 'zone', 'point'].indexOf(mode) >= 0) editSelect.value = ''
+        reset()
+      }
+
+      function run(logicalId, message, success) {
+        let id = zones ? zones[logicalId + '_id'] : null
+        if (!id) { notify('{{Commande introuvable}} : ' + logicalId, 'danger'); return }
+        jeedom.cmd.execute({
+          id: id,
+          value: { message: message },
+          error: function(error) { notify(error.message, 'danger') },
+          success: function() { notify(success, 'success'); reset() }
+        })
+      }
+      function edit(data, success) {
+        if (!confirm(WARNING)) return
+        run('map_edit', JSON.stringify(data), success)
       }
 
       function loadZones(stamp) {
@@ -71,56 +179,112 @@
               cells = new Uint8Array(raw.length)
               for (let i = 0; i < raw.length; i++) cells[i] = raw.charCodeAt(i)
             }
-            // Pièces disparues de la nouvelle carte : retirées de la sélection
+            tools.style.display = (zones && zones.transform) ? '' : 'none'
+            // Nouvelle carte : les tracés en pixels ne correspondent plus
             selected = selected.filter(function(id) { return cells && cells.indexOf(id) >= 0 })
+            rects = []; point = null
             draw()
           })
-          .catch(function() { zones = null; cells = null; draw() })
+          .catch(function() { zones = null; cells = null; tools.style.display = 'none'; draw() })
       }
 
-      img.addEventListener('click', function(event) {
-        if (!zones || !cells || !img.clientWidth) return
-        let ratio = img.naturalWidth / img.clientWidth
-        let x = Math.floor((event.offsetX * ratio - zones.padding) / zones.scale)
-        let y = Math.floor((event.offsetY * ratio - zones.padding) / zones.scale)
-        if (x < 0 || y < 0 || x >= zones.width || y >= zones.height) return
-        let id = cells[y * zones.width + x]
-        if (!id) return
-        let index = selected.indexOf(id)
-        if (index >= 0) selected.splice(index, 1)
-        else selected.push(id)
+      img.addEventListener('pointerdown', function(event) {
+        if (!zones || !img.clientWidth) return
+        let p = toPixel(event)
+        if (isRectMode() || isLineMode()) {
+          drag = [p[0], p[1], p[0], p[1]]
+          img.setPointerCapture(event.pointerId)
+          event.preventDefault()
+        }
+      })
+      img.addEventListener('pointermove', function(event) {
+        if (!drag) return
+        let p = toPixel(event)
+        drag[2] = p[0]; drag[3] = p[1]
         draw()
       })
-
-      cmd.querySelector('.mydreameClear').addEventListener('click', function() {
-        selected = []
-        draw()
-      })
-
-      cmd.querySelector('.mydreameClean').addEventListener('click', function() {
-        if (!selected.length) return
-        if (!zones || !zones.clean_rooms_id) {
-          notify('{{Commande « Nettoyer des pièces » introuvable}}', 'danger')
+      img.addEventListener('pointerup', function(event) {
+        if (!zones || !img.clientWidth) return
+        let p = toPixel(event)
+        if (drag) {
+          let shape = drag
+          drag = null
+          if (Math.abs(shape[2] - shape[0]) < 6 && Math.abs(shape[3] - shape[1]) < 6) { draw(); return }
+          if (mode == 'zone') { rects.push(shape); draw(); return }
+          if (mode == 'add_no_go' || mode == 'add_no_mop') {
+            rects = [shape]; draw()
+            edit({ op: mode, coords: segmentWorld(shape) }, '{{Zone envoyée au robot}}')
+            return
+          }
+          if (mode == 'add_wall') {
+            edit({ op: 'add_wall', coords: segmentWorld(shape) }, '{{Mur virtuel envoyé au robot}}')
+            draw(); return
+          }
+          if (mode == 'split') {
+            let room = roomAt((shape[0] + shape[2]) / 2, (shape[1] + shape[3]) / 2)
+            if (!room) { notify('{{Le milieu de la ligne doit être dans la pièce à découper}}', 'warning'); draw(); return }
+            if (confirm('{{Découper}} ' + roomName(room) + ' ?')) {
+              edit({ op: 'split', room: room, line: segmentWorld(shape) }, '{{Découpe envoyée au robot}}')
+            }
+            draw(); return
+          }
           return
         }
-        jeedom.cmd.execute({
-          id: zones.clean_rooms_id,
-          value: { message: selected.join(',') },
-          error: function(error) { notify(error.message, 'danger') },
-          success: function() {
-            notify('{{Nettoyage lancé}} : ' + selected.map(roomName).join(', '), 'success')
-            selected = []
-            draw()
-          }
-        })
+        let room = roomAt(p[0], p[1])
+        if (mode == 'rooms' || mode == 'merge') {
+          if (!room) return
+          let index = selected.indexOf(room)
+          if (index >= 0) selected.splice(index, 1)
+          else if (mode == 'merge' && selected.length >= 2) selected = [selected[1], room]
+          else selected.push(room)
+          draw()
+        } else if (mode == 'point') {
+          point = p
+          draw()
+        } else if (mode == 'rename') {
+          if (!room) return
+          let name = prompt('{{Nouveau nom pour}} ' + roomName(room), roomName(room))
+          if (name && name.trim()) edit({ op: 'rename', room: room, name: name.trim() }, '{{Nom envoyé au robot}}')
+        }
+      })
+
+      cmd.querySelectorAll('.mydreameMode').forEach(function(b) {
+        b.addEventListener('click', function() { setMode(b.dataset.mode) })
+      })
+      editSelect.addEventListener('change', function() {
+        let op = editSelect.value
+        if (!op) { setMode('rooms'); return }
+        if (op == 'clear_virtual') {
+          editSelect.value = ''
+          setMode('rooms')
+          edit({ op: 'clear_virtual' }, '{{Suppression envoyée au robot}}')
+          return
+        }
+        setMode(op)
+        editSelect.value = op
+        cmd.querySelectorAll('.mydreameMode').forEach(function(b) { b.classList.remove('btn-primary'); b.classList.add('btn-default') })
+      })
+      q('.mydreameClear').addEventListener('click', reset)
+      q('.mydreameGo').addEventListener('click', function() {
+        if (mode == 'rooms' && selected.length) {
+          let names = selected.map(roomName).join(', ')
+          run('clean_rooms', selected.join(','), '{{Nettoyage lancé}} : ' + names)
+        } else if (mode == 'zone' && rects.length) {
+          run('clean_zones', JSON.stringify(rects.map(segmentWorld)), '{{Nettoyage des zones lancé}}')
+        } else if (mode == 'point' && point) {
+          run('go_to', toWorld(point[0], point[1]).join(','), '{{Robot envoyé}}')
+        } else if (mode == 'merge' && selected.length == 2) {
+          edit({ op: 'merge', rooms: selected.slice() }, '{{Fusion envoyée au robot}}')
+        }
       })
 
       img.onload = function() { box.style.display = ''; empty.style.display = 'none'; draw() }
-      img.onerror = function() { box.style.display = 'none'; empty.style.display = '' }
+      img.onerror = function() { box.style.display = 'none'; tools.style.display = 'none'; empty.style.display = '' }
 
       jeedom.cmd.addUpdateFunction('#id#', function(_options) {
         if (!_options.value || _options.value == '0') {
           box.style.display = 'none'
+          tools.style.display = 'none'
           empty.style.display = ''
           return
         }

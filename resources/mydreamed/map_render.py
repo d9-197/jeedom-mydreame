@@ -527,6 +527,18 @@ def render_png(current: Frame, saved: Frame | None, rooms: list[dict] | None, ro
         "scale": SCALE,
         "padding": PADDING,
         "cells": base64.b64encode(zone.tobytes()).decode(),
+        # Pixel de l'image -> coordonnées du robot (mm), pour les zones, points et lignes
+        # tracés dans le widget : d'abord annuler la rotation (taille avant rotation
+        # width0 x height0), puis x = ax * px + bx, y = ay * py + by (cf. to_img, sans décalage).
+        "transform": {
+            "rotation": int(rotation or 0) if transpose is not None else 0,
+            "width0": size_before[0],
+            "height0": size_before[1],
+            "ax": base.grid / SCALE,
+            "bx": base.left + (min_x - PADDING / SCALE) * base.grid,
+            "ay": -base.grid / SCALE,
+            "by": (h * base.grid - 1) + base.top - (min_y - PADDING / SCALE) * base.grid,
+        },
     }
 
     out = io.BytesIO()

@@ -46,11 +46,28 @@ $pluginInfo = json_decode(file_get_contents(__DIR__ . '/info.json'), true);
 </div>
 <form class="form-horizontal">
     <fieldset>
-        <legend><i class="fas fa-user"></i> {{Compte Dreamehome}}</legend>
+        <?php
+        $statuses = config::byKey('account_statuses', 'mydreame', array());
+        if (!is_array($statuses)) {
+            $statuses = json_decode((string) $statuses, true) ?: array();
+        }
+        $daemonState = mydreame::deamon_info()['state'];
+        for ($i = 0; $i < mydreame::MAX_ACCOUNTS; $i++) {
+            $suffix = mydreame::accountSuffix($i);
+            if ($daemonState != 'ok') {
+                $accountStatus = 'stopped';
+            } elseif (isset($statuses[(string) $i])) {
+                $accountStatus = $statuses[(string) $i];
+            } else {
+                $accountStatus = ($i == 0) ? $status : '';
+            }
+            $accountLabel = isset($statusLabels[$accountStatus]) ? $statusLabels[$accountStatus] : array('default', $accountStatus);
+        ?>
+        <legend><i class="fas fa-user"></i> {{Compte Dreamehome}} <?php echo $i + 1; ?><?php if ($i > 0) { echo ' <small>({{facultatif}})</small>'; } ?></legend>
         <div class="form-group">
             <label class="col-md-4 control-label">{{E-mail}}</label>
             <div class="col-md-4">
-                <input class="configKey form-control" data-l1key="email" autocomplete="off"/>
+                <input class="configKey form-control" data-l1key="email<?php echo $suffix; ?>" autocomplete="off"/>
             </div>
         </div>
         <div class="form-group">
@@ -58,13 +75,13 @@ $pluginInfo = json_decode(file_get_contents(__DIR__ . '/info.json'), true);
                 <sup><i class="fas fa-question-circle tooltips" title="{{Un compte créé avec Google ou Apple doit d'abord avoir un mot de passe défini dans l'application Dreamehome}}"></i></sup>
             </label>
             <div class="col-md-4">
-                <input type="password" class="configKey form-control" data-l1key="password" autocomplete="new-password"/>
+                <input type="password" class="configKey form-control" data-l1key="password<?php echo $suffix; ?>" autocomplete="new-password"/>
             </div>
         </div>
         <div class="form-group">
             <label class="col-md-4 control-label">{{Région}}</label>
             <div class="col-md-4">
-                <select class="configKey form-control" data-l1key="region">
+                <select class="configKey form-control" data-l1key="region<?php echo $suffix; ?>">
                     <option value="eu">{{Europe}}</option>
                     <option value="us">{{Amérique}}</option>
                     <option value="cn">{{Chine}}</option>
@@ -74,21 +91,28 @@ $pluginInfo = json_decode(file_get_contents(__DIR__ . '/info.json'), true);
                 </select>
             </div>
         </div>
+        <?php if ($accountStatus != '') { ?>
         <div class="form-group">
             <label class="col-md-4 control-label">{{État de la connexion}}</label>
             <div class="col-md-4">
-                <span class="label label-<?php echo $label[0]; ?>"><?php echo $label[1]; ?></span>
-                <?php if ($status == 'connected') { ?>
-                    <span>&nbsp;<?php echo count($devices); ?> {{appareil(s) sur le compte}}</span>
-                <?php } ?>
+                <span class="label label-<?php echo $accountLabel[0]; ?>"><?php echo $accountLabel[1]; ?></span>
             </div>
         </div>
+        <?php } ?>
+        <?php } ?>
+        <legend><i class="fas fa-robot"></i> {{Appareils}}</legend>
+        <?php if (count($devices) == 0) { ?>
+        <div class="form-group">
+            <div class="col-md-8 col-md-offset-4">{{Aucun appareil connu pour l'instant}}</div>
+        </div>
+        <?php } ?>
         <?php if (count($devices) > 0) { ?>
         <div class="form-group">
             <label class="col-md-4 control-label">{{Appareils}}</label>
             <div class="col-md-6">
                 <?php foreach ($devices as $device) { ?>
-                    <div><?php echo htmlspecialchars((string) $device['name']) . ' (' . htmlspecialchars((string) $device['model']) . ')'; ?></div>
+                    <div><?php echo htmlspecialchars((string) $device['name']) . ' (' . htmlspecialchars((string) $device['model']) . ')'
+                        . (isset($device['account']) ? ' - compte ' . (intval($device['account']) + 1) : ''); ?></div>
                 <?php } ?>
             </div>
         </div>
