@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import io
 import math
+from collections import deque
 import re
 import struct
 
@@ -254,6 +255,35 @@ def _parse_path(text: str | None) -> list[tuple[str, int, int]]:
     return points
 
 
+def _inner_distance(types: bytes, w: int, h: int) -> list[int]:
+    """Distance (en cases, 4-voisinage) de chaque case de pièce au bord de sa pièce."""
+    dist = [-1] * (w * h)
+    queue = deque()
+    for index, value in enumerate(types):
+        if not 0 < value < 64:
+            continue
+        x, y = index % w, index // w
+        edge = x == 0 or y == 0 or x == w - 1 or y == h - 1
+        if not edge:
+            edge = (types[index - 1] != value or types[index + 1] != value
+                    or types[index - w] != value or types[index + w] != value)
+        if edge:
+            dist[index] = 0
+            queue.append(index)
+    while queue:
+        index = queue.popleft()
+        value, x = types[index], index % w
+        for n in (index - 1 if x > 0 else -1, index + 1 if x < w - 1 else -1, index - w, index + w):
+            if 0 <= n < w * h and dist[n] < 0 and types[n] == value:
+                dist[n] = dist[index] + 1
+                queue.append(n)
+    return dist
+
+
+def _overlaps(box, boxes) -> bool:
+    return any(box[0] < b[2] and b[0] < box[2] and box[1] < b[3] and b[1] < box[3] for b in boxes)
+
+
 def render_png(current: Frame, saved: Frame | None, rooms: list[dict] | None, room_label) -> bytes | None:
     """PNG de la carte, ou None si elle est vide.
 
@@ -320,17 +350,19 @@ def render_png(current: Frame, saved: Frame | None, rooms: list[dict] | None, ro
         if len(stroke) > 1:
             draw.line(stroke, fill=COLOR_PATH, width=max(2, round(longest / 300)), joint="curve")
 
+    marker_sizes = (max(8, longest / 45), max(6, longest / 80))  # demi-tailles base, robot
+
     # Base : plus grande que le robot pour rester visible quand il est dessus
     if current.charger is not None:
         cx, cy = to_img(current.charger[0], current.charger[1])
-        r = max(8, longest / 45)
+        r = marker_sizes[0]
         draw.rounded_rectangle([cx - r, cy - r, cx + r, cy + r], radius=r // 2, fill=COLOR_CHARGER,
                                outline=(255, 255, 255, 255), width=max(2, round(longest / 400)))
 
     # Robot (cercle et trait vers l'avant ; angle en degrés, y inversé à l'écran)
     if current.robot is not None:
         rx, ry = to_img(current.robot[0], current.robot[1])
-        r = max(6, longest / 80)
+        r = marker_sizes[1]
         draw.ellipse([rx - r, ry - r, rx + r, ry + r], fill=COLOR_ROBOT, outline=COLOR_ROBOT_OUTLINE, width=max(2, round(longest / 400)))
         angle = math.radians(current.robot[2])
         draw.line([rx, ry, rx + math.cos(angle) * r, ry - math.sin(angle) * r], fill=COLOR_ROBOT_OUTLINE, width=max(2, round(longest / 300)))
@@ -353,22 +385,86 @@ def render_png(current: Frame, saved: Frame | None, rooms: list[dict] | None, ro
             return ch - py, px
         return px, py
 
-    # Noms des pièces, après la rotation pour rester lisibles
+    # Noms des pièces, après la rotation pour rester lisibles. Chaque nom est
+    # placé au point de la pièce le plus éloigné de ses bords qui ne chevauche
+    # pas un nom déjà posé ; à défaut la police est réduite. Les petites pièces
+    # passent en premier, elles ont le moins de places possibles.
     if rooms:
         draw = ImageDraw.Draw(canvas, "RGBA")
-        font = _font(max(14, round(longest / 38)))
+        size = max(14, round(longest / 38))
+        fonts = [_font(size), _font(max(10, round(size * 0.8))), _font(max(9, round(size * 0.65)))]
+        dist = _inner_distance(types, w, h)
+        candidates: dict[int, list[tuple[int, int, int]]] = {}
+        for index, d in enumerate(dist):
+            if d > 0:
+                candidates.setdefault(types[index], []).append((d, index % w, h - 1 - index // w))
+        placed: list[tuple[float, float, float, float]] = []
+        for marker, radius in ((current.charger, marker_sizes[0]), (current.robot, marker_sizes[1])):
+            if marker is not None:  # pas d'étiquette sur la base ni sur le robot
+                mx, my = rotate(*to_img(marker[0], marker[1]))
+                placed.append((mx - radius, my - radius, mx + radius, my + radius))
+        labelled = []
         for room in rooms:
-            s = sums.get(int(room.get("id", -1)))
-            if not s or not s[2]:
-                continue
+            seg_id = int(room.get("id", -1))
             text = room_label(room)
-            if not text:
+            points = candidates.get(seg_id)
+            if not text or not points:
                 continue
-            px = (s[0] / s[2] - min_x + 0.5) * SCALE + PADDING
-            py = (s[1] / s[2] - min_y + 0.5) * SCALE + PADDING
-            px, py = rotate(px, py)
-            box = draw.textbbox((px, py), text, font=font, anchor="mm")
-            draw.rounded_rectangle([box[0] - 3, box[1] - 2, box[2] + 3, box[3] + 2], radius=3, fill=COLOR_TEXT_BG)
+            # Plus loin des bords d'abord ; à égalité, plus près du centre de la pièce
+            c = sums.get(seg_id) or [0, 0, 1]
+            cx, cy = c[0] / c[2], c[1] / c[2]
+            points.sort(key=lambda p: (-p[0], (p[1] - cx) ** 2 + (p[2] - cy) ** 2))
+            step = max(1, len(points) // 300)  # 300 essais au plus par pièce
+            labelled.append((len(points), seg_id, text, points[::step]))
+        labelled.sort(key=lambda item: item[0])
+        swapped = transpose in (Image.Transpose.ROTATE_90, Image.Transpose.ROTATE_270)
+        cw, ch = canvas.size
+
+        def in_room(seg_id: int, ux: float, uy: float) -> bool:
+            gx = int((ux - PADDING) / SCALE + min_x)
+            gy = int((uy - PADDING) / SCALE + min_y)
+            if not (0 <= gx < w and 0 <= gy < h):
+                return False
+            return types[(h - 1 - gy) * w + gx] in (seg_id, 100 + seg_id)
+
+        def try_place(seg_id, text, points, font, inside):
+            left, top, right, bottom = draw.textbbox((0, 0), text, font=font, anchor="mm")
+            half_w, half_h = (right - left) / 2 + 3, (bottom - top) / 2 + 2
+            if swapped:  # dimensions de l'étiquette vues dans la carte avant rotation
+                half_w, half_h = half_h, half_w
+            for _d, x, y in points:
+                ux, uy = (x - min_x + 0.5) * SCALE + PADDING, (y - min_y + 0.5) * SCALE + PADDING
+                if inside and not all(
+                    in_room(seg_id, ux + dx * half_w, uy + dy * half_h)
+                    for dx in (-1, 0, 1) for dy in (-1, 1)
+                ):
+                    continue
+                px, py = rotate(ux, uy)
+                box = draw.textbbox((px, py), text, font=font, anchor="mm")
+                box = (box[0] - 3, box[1] - 2, box[2] + 3, box[3] + 2)
+                if box[0] < 0 or box[1] < 0 or box[2] > cw or box[3] > ch or _overlaps(box, placed):
+                    continue
+                return px, py, box, font
+            return None
+
+        for _area, seg_id, text, points in labelled:
+            # 1) dans la pièce, taille décroissante ; 2) n'importe où sans chevauchement
+            choice = None
+            for inside in (True, False):
+                for font in fonts:
+                    choice = try_place(seg_id, text, points, font, inside)
+                    if choice:
+                        break
+                if choice:
+                    break
+            if choice is None:  # aucune place libre : au centre, en petit
+                _d, x, y = points[0]
+                px, py = rotate((x - min_x + 0.5) * SCALE + PADDING, (y - min_y + 0.5) * SCALE + PADDING)
+                box = draw.textbbox((px, py), text, font=fonts[-1], anchor="mm")
+                choice = (px, py, (box[0] - 3, box[1] - 2, box[2] + 3, box[3] + 2), fonts[-1])
+            px, py, box, font = choice
+            placed.append(box)
+            draw.rounded_rectangle(box, radius=3, fill=COLOR_TEXT_BG)
             draw.text((px, py), text, font=font, fill=COLOR_TEXT, anchor="mm")
 
     out = io.BytesIO()

@@ -194,7 +194,8 @@ class mydreame extends eqLogic {
 
     // Propriétés à libellé : le démon envoie <clé> (code) et <clé>_name (nom Tasshack).
     const ENUM_KEYS = array('state', 'status', 'error', 'charging_status', 'suction_level', 'water_volume');
-    const VALUE_KEYS = array('online', 'battery', 'cleaning_time', 'cleaned_area', 'main_brush_left', 'side_brush_left', 'filter_left');
+    const VALUE_KEYS = array('online', 'battery', 'cleaning_time', 'cleaned_area', 'main_brush_left', 'side_brush_left', 'filter_left',
+        'main_brush_time_left', 'side_brush_time_left', 'filter_time_left');
 
     private static $labels = null;
 
@@ -314,6 +315,12 @@ class mydreame extends eqLogic {
         foreach ($definitions as $def) {
             $cmd = $this->getCmd(null, $def['logicalId']);
             if (is_object($cmd)) {
+                // Jeedom retire l'apostrophe droite des noms (cleanComponanteName) :
+                // les commandes créées avant le passage à « ’ » sont renommées.
+                if (strpos($def['name'], '’') !== false && $cmd->getName() == str_replace('’', '', $def['name'])) {
+                    $cmd->setName($def['name']);
+                    $cmd->save();
+                }
                 continue;
             }
             $cmd = new mydreameCmd();
@@ -350,6 +357,88 @@ class mydreame extends eqLogic {
                 if (is_object($info)) {
                     $cmd->setValue($info->getId());
                 }
+            }
+            $cmd->setOrder($order++);
+            $cmd->save();
+        }
+        if (intval($this->getConfiguration('layoutVersion', 0)) < self::LAYOUT_VERSION) {
+            $this->applyDefaultLayout();
+            $this->setConfiguration('layoutVersion', self::LAYOUT_VERSION);
+            $this->save(true); // sans repasser par postSave
+        }
+    }
+
+    /*     * ************************* Disposition de la tuile *************** */
+
+    const LAYOUT_VERSION = 1;
+
+    // Tableau 2 x 2 : carte en haut à gauche, état et commandes en haut à droite,
+    // compteurs du nettoyage en bas à gauche, usure en bas à droite.
+    // Valeur : array(ligne, colonne, retour à la ligne après la commande).
+    const LAYOUT = array(
+        'map' => array(1, 1, 0),
+        'state' => array(1, 2, 0),
+        'status' => array(1, 2, 0),
+        'error' => array(1, 2, 1),
+        'battery' => array(1, 2, 0),
+        'charging' => array(1, 2, 0),
+        'online' => array(1, 2, 1),
+        'start' => array(1, 2, 0),
+        'pause' => array(1, 2, 0),
+        'stop' => array(1, 2, 0),
+        'dock' => array(1, 2, 0),
+        'locate' => array(1, 2, 0),
+        'refresh_map' => array(1, 2, 1),
+        'clean_room' => array(1, 2, 1),
+        'set_suction_level' => array(1, 2, 1),
+        'set_water_volume' => array(1, 2, 1),
+        'cleaning_time' => array(2, 1, 0),
+        'cleaned_area' => array(2, 1, 0),
+        'main_brush_left' => array(2, 2, 0),
+        'main_brush_time_left' => array(2, 2, 1),
+        'side_brush_left' => array(2, 2, 0),
+        'side_brush_time_left' => array(2, 2, 1),
+        'filter_left' => array(2, 2, 0),
+        'filter_time_left' => array(2, 2, 1),
+    );
+    // Masquées : la valeur est déjà affichée par la liste de réglage, ou la commande fait doublon.
+    const LAYOUT_HIDDEN = array('suction_level', 'water_volume', 'rooms', 'refresh_rooms');
+
+    /**
+     * Disposition « tableau » de Jeedom, appliquée une fois par version de LAYOUT_VERSION.
+     * L'utilisateur peut ensuite la modifier dans la configuration avancée de l'équipement.
+     */
+    public function applyDefaultLayout() {
+        $this->setDisplay('layout::dashboard', 'table');
+        $this->setDisplay('layout::dashboard::table::nbLine', 2);
+        $this->setDisplay('layout::dashboard::table::nbColumn', 2);
+        $this->setDisplay('layout::dashboard::table::parameters', array(
+            'center' => 1,
+            'styletd' => 'padding:3px;',
+            'style::td::1::1' => 'vertical-align:top;',
+            'style::td::1::2' => 'vertical-align:middle;',
+        ));
+        $order = 0;
+        foreach (self::LAYOUT as $logicalId => $place) {
+            $cmd = $this->getCmd(null, $logicalId);
+            if (!is_object($cmd)) {
+                continue;
+            }
+            $this->setDisplay('layout::dashboard::table::cmd::' . $cmd->getId() . '::line', $place[0]);
+            $this->setDisplay('layout::dashboard::table::cmd::' . $cmd->getId() . '::column', $place[1]);
+            $cmd->setDisplay('forceReturnLineAfter', $place[2]);
+            $cmd->setIsVisible(1);
+            $cmd->setOrder($order++);
+            $cmd->save();
+        }
+        foreach ($this->getCmd() as $cmd) {
+            if (isset(self::LAYOUT[$cmd->getLogicalId()])) {
+                continue;
+            }
+            $this->setDisplay('layout::dashboard::table::cmd::' . $cmd->getId() . '::line', 2);
+            $this->setDisplay('layout::dashboard::table::cmd::' . $cmd->getId() . '::column', 2);
+            if (in_array($cmd->getLogicalId(), self::LAYOUT_HIDDEN)) {
+                $cmd->setIsVisible(0);
             }
             $cmd->setOrder($order++);
             $cmd->save();

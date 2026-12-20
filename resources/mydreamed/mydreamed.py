@@ -73,9 +73,12 @@ PROPERTIES: dict[tuple[int, int], tuple[str, type[IntEnum] | None]] = {
     (4, 3): ("cleaned_area", None),
     (4, 4): ("suction_level", DreameVacuumSuctionLevel),
     (4, 5): ("water_volume", DreameVacuumWaterVolume),
+    (9, 1): ("main_brush_time_left", None),
     (9, 2): ("main_brush_left", None),
+    (10, 1): ("side_brush_time_left", None),
     (10, 2): ("side_brush_left", None),
     (11, 1): ("filter_left", None),
+    (11, 2): ("filter_time_left", None),
 }
 
 
