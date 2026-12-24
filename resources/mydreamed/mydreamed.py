@@ -549,7 +549,8 @@ class MyDreameDaemon(BaseDaemon):
         except OSError as ex:
             self._logger.warning("Écriture de la carte impossible : %s", ex)
             return
-        self._logger.debug("Carte de %s enregistrée (%d octets)", mask(robot.did), len(png))
+        self._logger.info("Carte de %s enregistrée (%d octets, outils du widget : %s)", mask(robot.did), len(png),
+                          "oui" if zones and zones.get("transform") else "non")
         await self.add_change(f"devices::{robot.did}::map_time", int(time.time()))
 
     # ------------------------------------------------------------------ carte en direct

@@ -24,6 +24,7 @@
     </div>
     <span class="mydreameNoMap">{{Pas encore de carte}}</span>
     <div class="mydreameHint" style="font-size:0.9em;opacity:0.8;"></div>
+    <div class="mydreameStale text-warning" style="display:none;font-size:0.9em;">{{Les outils de la carte ont besoin d’une carte relue par la version actuelle du démon : cliquez sur « Relire la carte ».}}</div>
     <div class="mydreameSelBar" style="display:none;margin-top:4px;">
       <span class="mydreameSelNames"></span><br>
       <a class="btn btn-xs btn-success mydreameGo"><i class="fas fa-play"></i> <span class="mydreameGoLabel"></span></a>
@@ -40,7 +41,7 @@
       let q = function(sel) { return cmd.querySelector(sel) }
       let box = q('.mydreameMapBox'), img = q('.mydreameMap'), canvas = q('.mydreameSel')
       let empty = q('.mydreameNoMap'), bar = q('.mydreameSelBar'), tools = q('.mydreameTools')
-      let editSelect = q('.mydreameEdit'), hint = q('.mydreameHint')
+      let editSelect = q('.mydreameEdit'), hint = q('.mydreameHint'), stale = q('.mydreameStale')
       let zones = null, cells = null
       let mode = 'rooms'      // rooms, zone, point, ou une opération d'édition
       let selected = []       // pièces (modes rooms et merge)
@@ -179,17 +180,19 @@
               cells = new Uint8Array(raw.length)
               for (let i = 0; i < raw.length; i++) cells[i] = raw.charCodeAt(i)
             }
-            tools.style.display = (zones && zones.transform) ? '' : 'none'
+            if (!zones || !zones.transform) zones = null
+            stale.style.display = zones ? 'none' : ''
             // Nouvelle carte : les tracés en pixels ne correspondent plus
             selected = selected.filter(function(id) { return cells && cells.indexOf(id) >= 0 })
             rects = []; point = null
             draw()
           })
-          .catch(function() { zones = null; cells = null; tools.style.display = 'none'; draw() })
+          .catch(function() { zones = null; cells = null; stale.style.display = ''; draw() })
       }
 
       img.addEventListener('pointerdown', function(event) {
-        if (!zones || !img.clientWidth) return
+        if (!zones) { stale.style.display = ''; return }
+        if (!img.clientWidth) return
         let p = toPixel(event)
         if (isRectMode() || isLineMode()) {
           drag = [p[0], p[1], p[0], p[1]]
@@ -278,7 +281,7 @@
         }
       })
 
-      img.onload = function() { box.style.display = ''; empty.style.display = 'none'; draw() }
+      img.onload = function() { box.style.display = ''; tools.style.display = ''; empty.style.display = 'none'; draw() }
       img.onerror = function() { box.style.display = 'none'; tools.style.display = 'none'; empty.style.display = '' }
 
       jeedom.cmd.addUpdateFunction('#id#', function(_options) {
